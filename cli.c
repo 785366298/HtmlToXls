@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -89,16 +90,15 @@ done:
 int main(int argc, char **argv) {
     /* A file-size quota must take the normal write-error cleanup path. */
     signal(SIGXFSZ,SIG_IGN);
-    bool force = false;
-    const char *input = NULL, *output = NULL;
-    for (int i=1; i<argc; ++i) {
-        if (!strcmp(argv[i],"--force") && !force) force = true;
-        else if (!strncmp(argv[i],"--",2)) goto usage;
-        else if (!input) input = argv[i];
-        else if (!output) output = argv[i];
-        else goto usage;
+    bool force = argc == 4 && !strcmp(argv[3],"--force");
+    if (argc != 2 && argc != 3 && !force) goto usage;
+    const char *input = argv[1], *output = argc>=3 ? argv[2] : NULL;
+    if (!*input || *input=='-') goto usage;
+    if (output) {
+        const char *base = basename_of(output);
+        size_t len = strlen(base);
+        if (*output=='-' || len<=4 || strcasecmp(base+len-4,".xls")) goto usage;
     }
-    if (!input || !input[0] || (output && !output[0])) goto usage;
     char *generated = NULL;
     if (!output) {
         const char *base = basename_of(input), *dot = strrchr(base,'.');
@@ -113,10 +113,12 @@ int main(int argc, char **argv) {
         fprintf(stderr,"转换失败：%s\n",error);
         return 1;
     }
-    printf("转换成功：%u 张表，%" PRIu64 " 行，%u 张图片未嵌入\n",
-           result.sheets,result.rows,result.images);
+    printf("转换成功，%u 张表，%" PRIu64 " 行，%u 张图片已嵌入（%u 份媒体），"
+           "%u 张图片未嵌入（损坏 %u，不支持 %u，外部 %u，超限 %u）\n",
+           result.sheets,result.rows,result.embedded,result.unique_media,result.not_embedded,
+           result.image_bad,result.image_unsupported,result.image_external,result.image_over_limit);
     return 0;
 usage:
-    fprintf(stderr,"用法：html2xls_cli 输入.html [输出.xls] [--force]\n");
+    fprintf(stderr,"用法：html2xls_cli 输入.html [输出.xls [--force]]\n");
     return 2;
 }

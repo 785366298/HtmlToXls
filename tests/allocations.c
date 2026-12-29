@@ -45,7 +45,10 @@ static bool output(void *arg, const void *data, size_t n) {
 }
 int main(void) {
     const char input[] = "<title>example</title><table><caption>FAKE</caption>"
-        "<tr><td rowspan=2>FAKE<img alt='example'> more text <table>"
+        "<tr><td rowspan=2>FAKE<img alt='example'> more text <img src='data:image/png;base64,"
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9\n"
+        "HQAAAABJRU5ErkJggg=='>"
+        "<img src='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAkQBADs='><table>"
         "<tr><td>inner</td></tr></table></td><td>example</td></tr>"
         "<tr><td>example</td></tr></table>";
     size_t count = 0;
@@ -55,7 +58,7 @@ int main(void) {
         attempts = 0;
         bool ok = htx_convert(input,strlen(input),output,&wrote,&result);
         if (reject == 0) {
-            assert(ok && wrote && attempts>10);
+            assert(ok && wrote && attempts>10 && result.embedded==2);
             count = attempts;
         } else {
             assert(!ok && !wrote && result.error);

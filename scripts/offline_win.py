@@ -2,9 +2,11 @@
 from pathlib import Path
 import re
 import subprocess
+from resources import generate
 
 out = Path("build/win")
 out.mkdir(exist_ok=True, parents=True)
+generate()
 imports = {}
 for line in Path("win_minimal.h").read_text().splitlines():
     entry = re.match(r"^([A-Z0-9]+)\([^,]+, (\w+), ", line)
@@ -27,4 +29,4 @@ for source in ("html2xls_core", "biff8", "main_win32", "win_runtime"):
     objects.append(obj)
 subprocess.run(["ld.lld", "-flavor", "link", "/entry:win_entry", "/machine:x64", "/nodefaultlib",
                 "/subsystem:windows", "/dynamicbase", "/nxcompat", "/timestamp:0",
-                "/out:build/HtmlToXls.exe", *objects, *libs], check=True)
+                "/out:build/HtmlToXls.exe", *objects, "build/html2xls.res", *libs], check=True)

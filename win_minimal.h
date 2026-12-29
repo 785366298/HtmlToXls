@@ -19,6 +19,9 @@ typedef intptr_t LPARAM, LRESULT;
 typedef LRESULT (CALLBACK *WNDPROC)(HWND,UINT,WPARAM,LPARAM);
 typedef DWORD (WINAPI *THREADPROC)(void *);
 typedef struct { int64_t QuadPart; } LARGE_INTEGER;
+typedef struct { int32_t x,y; } POINT;
+typedef struct { POINT ptReserved, ptMaxSize, ptMaxPosition, ptMinTrackSize, ptMaxTrackSize; } MINMAXINFO;
+typedef intptr_t (WINAPI *FARPROC)(void);
 typedef struct { int32_t left,top,right,bottom; } RECT;
 typedef struct {
     DWORD dwFileAttributes;
@@ -118,7 +121,17 @@ USER32(void, PostQuitMessage, (int));
 USER32(BOOL, PostMessageW, (HWND,UINT,WPARAM,LPARAM));
 USER32(LRESULT, SendMessageW, (HWND,UINT,WPARAM,LPARAM));
 USER32(int, MessageBoxW, (HWND,LPCWSTR,LPCWSTR,UINT));
-USER32(BOOL, SetProcessDPIAware, (void));
+KERNEL32(FARPROC, GetProcAddress, (HINSTANCE,const char *));
+KERNEL32(DWORD, WaitForSingleObject, (HANDLE,DWORD));
+USER32(uintptr_t, SetTimer, (HWND,uintptr_t,UINT,void *));
+USER32(BOOL, KillTimer, (HWND,uintptr_t));
+USER32(int, GetWindowTextLengthW, (HWND));
+USER32(BOOL, MoveWindow, (HWND,int,int,int,int,BOOL));
+USER32(BOOL, SetWindowPos, (HWND,HWND,int,int,int,int,UINT));
+USER32(BOOL, GetClientRect, (HWND,RECT *));
+USER32(HANDLE, GetDC, (HWND));
+USER32(int, ReleaseDC, (HWND,HANDLE));
+GDI32(int, GetDeviceCaps, (HANDLE,int));
 GDI32(HFONT, CreateFontW, (int,int,int,int,int,DWORD,DWORD,DWORD,DWORD,DWORD,DWORD,DWORD,DWORD,LPCWSTR));
 GDI32(BOOL, DeleteObject, (HGDIOBJ));
 SHELL32(LPWSTR *, CommandLineToArgvW, (LPCWSTR,int *));
@@ -170,7 +183,17 @@ COMDLG32(BOOL, GetSaveFileNameW, (OPENFILENAMEW *));
 #define CW_USEDEFAULT ((int)0x80000000u)
 #define SW_SHOW 5
 #define IDC_ARROW ((LPCWSTR)32512)
-#define IDI_APPLICATION ((LPCWSTR)32512)
+#define WM_SIZE 5
+#define WM_GETMINMAXINFO 0x24
+#define WM_TIMER 0x113
+#define WM_DPICHANGED 0x2e0
+#define SWP_NOZORDER 4
+#define SWP_NOACTIVATE 16
+#define WAIT_OBJECT_0 0
+#define WS_THICKFRAME 0x40000
+#define WS_MAXIMIZEBOX 0x10000
+#define SS_RIGHT 2
+#define IDOK 1
 #define LOWORD(v) ((WORD)(v))
 #define MB_ICONWARNING 0x30
 #define MB_YESNO 4

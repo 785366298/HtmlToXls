@@ -44,6 +44,15 @@ int main(void) {
     sink = (Sink){.reject=true};
     assert(!htx_convert(sample,sizeof(sample)-1,receive,&sink,&result));
     assert(result.error && sink.writes==1);
+    const char png[]="<table><tr><td><img src='data:image/png;base64,"
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9\r\n"
+        "HQAAAABJRU5ErkJggg=&Tab;='>"
+        "<img src='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///&#10;ywAAAAAAQABAAACAkQBADs='></table>";
+    sink=(Sink){0};
+    assert(htx_convert(png,sizeof(png)-1,receive,&sink,&result));
+    assert(result.embedded==2 && !result.not_embedded && result.unique_media==2);
+    sink=(Sink){.reject=true};
+    assert(!htx_convert(png,sizeof(png)-1,receive,&sink,&result) && sink.writes==1);
     check(NULL,0);
     for (size_t i=0; i<=sizeof(sample); ++i) check(sample,i);
     for (int k=0; k<10000; ++k) {

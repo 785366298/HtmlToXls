@@ -48,15 +48,24 @@ def validation():
             elif kind == "soft":
                 alias.symlink_to(src)
             else:
-                alias = src
+                alias = t/"same.xls"
+                alias.write_bytes(src.read_bytes())
+                assert "同一个文件" in run(alias, alias, "--force", status=1)
+                assert alias.read_bytes() == src.read_bytes()
+                continue
             assert "同一个文件" in run(src, alias, "--force", status=1)
             assert src.read_text() == table("FAKE")
         src.write_text(table("example"))
-        run(src, "--force")
+        run(src, src.with_suffix(".xls"), "--force")
         assert dst.read_bytes() != original
         run(src, t/"missing"/"out.xls", status=1)
         run(t/"missing.html", status=1)
         run(status=2)
+        for args in [(src, "--force"), ("--force", dst), (src, "--fake.xls"),
+                     (src, t/"FAKE.xlsx"), (src, ""), (src, dst, "--force", "--force")]:
+            run(*args, status=2)
+        assert not (t/"FAKE.xlsx").exists()
+        run(src, t/"FAKE.XlS")
         run(src, dst, "--unknown", status=2)
         # Simulate a full disk after part of the temporary file is written.
         def limit_output():
@@ -85,6 +94,20 @@ def validation():
                "<table>"+"<tr>"*65537+"</table>",
                b"<table><tr><td>\xff</td></tr></table>",
                b"<table><tr><td>\xf0\x80\x80\x80</td></tr></table>"]
+        bad += [table(v) for v in (
+            "A<td,foo>FAKE", "A<script\x60>FAKE</script>", "A<![CDATA[X>Y]]>B",
+            "<svg><![CDATA[X</svg>", "<svg/>A<![CDATA[X]]>", "<svg>FAKE",
+            "A<?x a='>'?>B", "A<!ENTITY x 'FAKE'>B", '<img alt="x < y">',
+            "A</th><td>B", "A</td junk><td>B", "A</td/><td>B", "A</tfoot>",
+            "A</td></tr></tfoot><tr><td>B")]
+        for tag in ("script", "style"):
+            for tail in (" attr", "/", " x=y", "!"):
+                bad.append(table(f"A<{tag}>X</{tag}{tail}>B<{tag}>C</{tag}>D"))
+        bad += ["<table><caption>A</caption><caption>B</caption></table>",
+                "<table><thead><tr><th rowspan=2>A</thead><tbody><tr><td>B</table>",
+                "<table><tr><td rowspan=2>A<tbody><tr><td>B</table>",
+                "<table><tbody><tr><td rowspan=2>A</tbody></table>",
+                "<table><tbody><tr><td>A</thead></table>"]
         for case in bad:
             src.write_bytes(case if isinstance(case, bytes) else case.encode())
             message = run(src, dst, status=1)
@@ -100,15 +123,44 @@ def validation():
         print(f"PASS CLI 默认输出、同文件/软硬链接、覆盖保护、{len(bad)} 种异常输入及失败清理")
 
 
+def fidelity():
+    cases = [
+        ("A<script.x-f>F</script.x-f>B<script>0</script>C", "AFBC"),
+        ("A<td.foo>FAKE</td.foo>B<my-el>C</my-el>", "AFAKEBC"),
+        ("A<svg><text><![CDATA[FAKE<&amp;>]]></text></svg>B", "AFAKE<&amp;>B"),
+        ("A<script>ignore </scriptx> too</sCrIpT >B<style>0</style>C", "ABC"),
+        ('<img alt="x &lt; y">', "[图片: x < y]"),
+        ("6", "6"), ("'6", "'6"), ("00123", "00123"),
+        ("12345678901234567890", "12345678901234567890"), ("=1+2", "=1+2")]
+    html = "<!DOCTYPE html><table><tr>"+"".join("<td>"+v for v,_ in cases)+"</table>"
+    sheets = [("Table1", [[v for _,v in cases]], [])]
+    html += ("<table><thead><tr><th>FAKE<th>B<th>C</thead>"
+             "<tbody><tr><td rowspan=0 colspan=2>X<td>Y<tr><td>Z</tbody>"
+             "<tfoot><tr><td>W</tfoot></table><table><tr><td rowspan=3>FAKE</table>")
+    sheets += [("Table2", [["FAKE","B","C"],["X","","Y"],["","","Z"],["W","",""]], ["A2:B3"]),
+               ("Table3", [["FAKE"],[""],[""]], ["A1:A3"])]
+    for original, assigned in [("Łódź","Łódź"),("łódź","łódź (2)"),("Ё","Ё"),("ё","ё (2)"),
+                               ("Ā","Ā"),("ā","ā (2)"),("𐐀","𐐀"),("𐐨","𐐨 (2)"),
+                               ("Straße","Straße"),("STRASSE","STRASSE (2)")]:
+        html += table(original, original)
+        sheets.append((assigned, [[original]], []))
+    src = example("fidelity", html)
+    dst = src.with_suffix(".xls")
+    assert "13 张表，18 行" in run(src, dst, "--force")
+    stream = workbook(dst)
+    assert [v[8:].decode("utf-16le") for k,v in records(stream) if k==0x85] == [s[0] for s in sheets]
+    return {dst:sheets}
+
+
 def fixtures():
     expected = {}
     sample = BUILD/"synthetic.xls"
     out = run(ROOT/"samples/synthetic.html", sample, "--force")
-    assert "1 张表，3 行，1 张图片未嵌入" in out
+    assert "1 张表，3 行，1 张图片已嵌入" in out and "0 张图片未嵌入" in out
     expected[sample] = [("导出示例", [
         ["Issuer", "Name", "Type", "QR Code", "UUID", "Note", "Favorite", "Algo",
          "Digits", "Secret", "Counter", "PIN"],
-        ["Example Corp", "user@example.com", "TOTP", "[图片: 示例二维码]",
+        ["Example Corp", "user@example.com", "TOTP", "",
          "00000000-1111-2222-3333-444444444444", "中文备注 & 符号 <测试>", "true",
          "SHA1", "6", "FAKESECRETEXAMPLE000", "-", "-"],
         ["", "00123", "HOTP", "", "12345678901234567890", "", "false", "SHA256",
@@ -118,7 +170,7 @@ def fixtures():
 
     def add(name, html, sheets, images=0):
         src = example(name, html)
-        out = run(src, "--force")
+        out = run(src, src.with_suffix(".xls"), "--force")
         assert f"{len(sheets)} 张表" in out and f"{images} 张图片未嵌入" in out
         expected[src.with_suffix(".xls")] = sheets
 
@@ -153,12 +205,27 @@ def fixtures():
         table("3", "EXAMPLE")+table("4", "example"),
         [(name, [[value]], []) for name, value in
          [("example", "FAKE"), ("example (2)", "2"), ("EXAMPLE (3)", "3"), ("example (4)", "4")]])
+    expected.update(fidelity())
+    from pictures import images
+    inspect = images(expected, example, run, sample)
+    for name, grid in [
+        ("display", [["WWWWWWWWWW","X","FAKE","X"], ["FAKEWWWWMMMM88WW","X","6","X"],
+                     ["FAKEWM@example.com","X","00123","X"], ["FAKEWWWWWWWWWWWW","X","'6","X"],
+                     ["FAKE123456789012","X","=1+2","X"], ["iiiifakeiiiiiiii","X","0000","X"]]),
+        ("head", [["FAKEWWWWWWWWWWWW","X"],["FAKEWWWWWWWWWWWW","X"],
+                  ["6","X"],["00123","X"],["2026-01-01","X"]])]:
+        html="<table>"+"".join("<tr>"+("<th>" if i==0 else "<td>")+
+                ("<th>" if i==0 else "<td>").join(row) for i,row in enumerate(grid))+"</table>"
+        add(name,html,[("Table1",grid,[])])
     for path in expected:
         check_format(path)
     print("PASS CFB 链、BIFF8 BOF、文本格式、列宽、加粗、冻结窗格、BLANK")
     calc(expected)
     for path, sheets in expected.items():
         compare(path, sheets)
+    inspect()
+    from verify import layout_checks
+    layout_checks()
 
 
 def stress():
@@ -172,7 +239,7 @@ def stress():
                 start = r*20 % len(data)
                 f.write("<tr>"+"".join("<td>"+v+"</td>" for v in data[start:start+20])+"</tr>")
             f.write("</table>")
-        assert "10000 行" in run(src, "--force")
+        assert "10000 行" in run(src, src.with_suffix(".xls"), "--force")
         src.unlink()
         check_stress(dst, data)
         calc([dst])
@@ -184,19 +251,19 @@ def stress():
         dst.with_suffix(".xlsx").unlink(missing_ok=True)
     rows = "<tr><td colspan=2>FAKE</td></tr>"*1050
     many = example("many", "<table>"+rows+"</table>")
-    run(many, "--force")
+    run(many, many.with_suffix(".xls"), "--force")
     stream = workbook(many.with_suffix(".xls"))
     offset, = [u32(v, 0) for k, v in records(stream) if k == 0x85]
     assert [u16(v, 0) for k, v in records(stream, offset) if k == 0xe5] == [1027, 23]
     print("PASS 1050 个合并区域分段")
     edge = example("edge", "<table>"+"<tr>"*65536+"<td colspan=255>FAKE<td>example</table>")
-    run(edge, "--force")
+    run(edge, edge.with_suffix(".xls"), "--force")
     stream = workbook(edge.with_suffix(".xls"))
     off, = [u32(v, 0) for k, v in records(stream) if k == 0x85]
     cells = [(u16(v, 0), u16(v, 2)) for k, v in records(stream, off) if k == 0xfd]
     assert cells == [(65535, 0), (65535, 255)]
     names = example("names", table("FAKE", "example")*2048)
-    run(names, "--force")
+    run(names, names.with_suffix(".xls"), "--force")
     stream = workbook(names.with_suffix(".xls"))
     tabs = [v[8:].decode("utf-16le") for k, v in records(stream) if k == 0x85]
     assert len(set(tabs)) == 2048 and tabs[-1] == "example (2048)"

@@ -1,0 +1,268 @@
+"""Independent OfficeArt, Calc relationships, geometry and raster checks."""
+import base64
+import io
+import posixpath
+import random
+import struct
+import xml.etree.ElementTree as ET
+import zlib
+from zipfile import ZipFile
+
+from PIL import Image, ImageDraw
+from verify import workbook, records, u16, u32, NS
+
+
+def picture(fmt, size, color, **opts):
+    if color=="noise":
+        im=Image.frombytes("RGB",size,random.Random(982).randbytes(size[0]*size[1]*3))
+    else:
+        im=Image.new("RGB",size,color)
+        ImageDraw.Draw(im).rectangle((1,1,size[0]//2,size[1]//2),fill="black")
+    f=io.BytesIO()
+    im.save(f,format=fmt,**opts)
+    return f.getvalue()
+
+
+def img(raw, kind="png", fold=None):
+    payload=base64.b64encode(raw).decode()
+    if fold:
+        assert len(payload)>76
+        payload=fold.join(payload[i:i+76] for i in range(0,len(payload),76))
+    return '<img alt="FAKE" src="data:image/'+kind+';base64,'+payload+'">'
+
+
+def data_uris(create):
+    # A valid one-pixel PNG with two required padding characters.
+    png=("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8Dw"
+         "HwAFAAH/iZk9HQAAAABJRU5ErkJggg==")
+    prefix="data:image/png;base64,"
+
+    def check(name, sources, embedded, media, bad, unsupported):
+        cells="".join('<td>F<img alt="FAKE" src="'+src+'">A' for src in sources)
+        row=["FA"]*embedded+["F[图片: FAKE]A"]*(bad+unsupported)
+        create(name,"<table><tr>"+cells+"</table>",[("Table1",[row],[])],
+               f"{embedded} 张图片已嵌入（{media} 份媒体），{bad+unsupported} 张图片未嵌入"
+               f"（损坏 {bad}，不支持 {unsupported}，外部 0，超限 0）")
+
+    check("uri-valid",[
+        prefix+png,
+        "DaTa:ImAgE/PnG;BaSe64,"+png,
+        prefix+" \t"+png[:5]+"\r\n \t"+png[5:-1]+"\n=\r",
+        prefix+png[:7]+"&#9;&#x20;&#13;&#xA;"+png[7:-2]+"&#61;&#10;=&#32;",
+        prefix+png[:9]+"&Tab;&NewLine;"+png[9:],
+        "&#9;data&#58;image/png;base64&#44;\n"+png,
+    ],6,1,0,0)
+    check("uri-bad",[
+        prefix+png[:3]+"\n@"+png[3:],
+        prefix+png[:3]+"&nbsp;"+png[3:],
+        prefix+png[:3]+"\u00a0"+png[3:],
+        prefix+png.rstrip("="),
+        prefix+png[:-1]+"\n",
+        prefix+png+" \t=",
+        prefix+png[:-3]+"h\n==",  # Nonzero pad bits, same decoded bytes.
+        prefix+png[:12]+"=\r\n"+png[13:],
+        "data:image/jpeg;base64,\n"+png,
+        prefix+" \t&#10;\r\n",
+        prefix[:-1],
+    ],0,0,11,0)
+    check("uri-unsupported",[
+        "data:image/png;charset=utf-8;base64,"+png,
+        "data:image/p ng;base64,"+png,
+        "data:image/webp;base64,"+png,
+    ],0,0,0,3)
+    print("PASS data URI 空白与实体、大小写、媒体去重、填充和 MIME 分类")
+
+
+def sized_png(png, size):
+    # Insert a valid tEXt chunk before IEND to hit the decoded byte limit exactly.
+    length=size-len(png)-12
+    chunk=b"tEXt"+b"FAKE\0".ljust(length,b"x")
+    return png[:-12]+struct.pack(">I",length)+chunk+struct.pack(">I",zlib.crc32(chunk))+png[-12:]
+
+
+def pixels(raw):
+    with Image.open(io.BytesIO(raw)) as im:
+        return im.size, im.convert("RGBA").tobytes()
+
+
+def children(data):
+    at=0
+    while at<len(data):
+        header, kind, size=struct.unpack_from("<HHI",data,at)
+        at+=8
+        assert at+size<=len(data)
+        yield kind, header>>4, data[at:at+size]
+        at+=size
+    assert at==len(data)
+
+
+def unpack_art(path, sources):
+    stream=workbook(path)
+    g=list(records(stream))
+    ix=next(i for i,(k,v) in enumerate(g) if k==0xeb)
+    parts=[g[ix][1]]
+    while g[ix+1][0]==0x3c:
+        ix+=1
+        parts.append(g[ix][1])
+    assert len(parts)>=3 and all(len(p)==8224 for p in parts[:-1])
+    (kind,_,root),=children(b"".join(parts))
+    assert kind==0xf000
+    group=list(children(root))
+    assert [k for k,_,_ in group]==[0xf006,0xf001,0xf00b,0xf11e]
+    assert struct.unpack("<8I",group[0][2])==(2050,3,7,2,1,5,2,2)
+    media=list(children(group[1][2]))
+    assert group[1][1]==len(media)==4
+    for i,(kind,fmt,data) in enumerate(media):
+        assert kind==0xf007 and fmt==data[0]==(5 if i==1 else 6)
+        assert u32(data,24)==(2 if i==0 else 1) and u32(data,20)==len(data)-36
+        (blip,_,payload),=children(data[36:])
+        assert blip==(0xf01d if i==1 else 0xf01e) and payload[:16]==data[2:18]
+        if i!=2:
+            assert payload[17:]==sources[i]
+        assert pixels(payload[17:])==pixels(sources[i])
+    for idx,off in enumerate(v for k,v in g if k==0x85):
+        recs=list(records(stream,u32(off,0)))
+        parts=[v for k,v in recs if k==0xec]
+        assert len(parts)==(4 if idx==0 else 1)
+        pairs=[(k,v) for k,v in recs if k in (0xec,0x5d)]
+        assert [k for k,_ in pairs]==[0xec,0x5d]*len(parts)
+        (typ,_,drawing),=children(b"".join(parts))
+        assert typ==0xf002
+        (typ,did,dg),(_,_,shapes)=children(drawing)
+        assert typ==0xf008 and did==idx+1
+        assert struct.unpack("<II",dg)==(len(parts)+1,did*1024+len(parts))
+        tree=list(children(shapes))
+        assert len(tree)==len(parts)+1
+        for j,(_,_,shape) in enumerate(tree[1:],1):
+            obj=pairs[2*j-1][1]
+            assert len(obj)==26 and struct.unpack_from("<4H",obj)==(21,18,8,j)
+            fsp,opt,anchor,end=children(shape)
+            assert fsp[:2]==(0xf00a,75) and u32(fsp[2],0)==1024*did+j
+            assert opt[0]==0xf00b and u16(opt[2],0)==0x4104 and u32(opt[2],2)==j
+            assert anchor[0]==0xf010 and end==(0xf011,0,b"")
+            flags,c,x,r,y,c2,x2,r2,y2=struct.unpack("<9H",anchor[2])
+            assert not flags and c==c2 and r==r2 and x<x2<1024 and y<y2<256
+    print("PASS XLS 图组、分段、5 组 OBJ 与形状、4 份 BLIP 引用及原图字节和像素")
+
+
+def rels(z, part):
+    base, name=posixpath.split(part)
+    links=ET.fromstring(z.read(posixpath.join(base,"_rels",name+".rels")))
+    assert all(link.get("TargetMode","Internal")=="Internal" for link in links)
+    return {link.get("Id"):posixpath.normpath(posixpath.join(base,link.get("Target"))).lstrip("/")
+            for link in links}
+
+
+def check_export(path, expected, media):
+    rid="{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+    seen=set()
+    errors=[]
+    with ZipFile(path.with_suffix(".xlsx")) as z:
+        assert len([p for p in z.namelist() if p.startswith("xl/media/")])==media
+        assert len([p for p in z.namelist() if p.startswith("xl/drawings/drawing")])==len(expected)
+        for i,items in enumerate(expected,1):
+            sheet=f"xl/worksheets/sheet{i}.xml"
+            page=ET.fromstring(z.read(sheet))
+            drawing=rels(z,sheet)[page.find(NS+"drawing").get(rid+"id")]
+            shapes=ET.fromstring(z.read(drawing))
+            assert len(shapes)==len(items)
+            widths={}
+            for col in page.iter(NS+"col"):
+                for j in range(int(col.get("min"))-1,int(col.get("max"))):
+                    widths[j]=round(float(col.get("width")))*7.4
+            heights={int(row.get("r"))-1:float(row.get("ht"))*4/3 for row in page.iter(NS+"row")}
+            for a,(c,r,x,y,w,h,raw) in zip(shapes,items):
+                assert a.tag.endswith("}twoCellAnchor") and a.get("editAs")=="oneCell"
+                assert next(a.iterfind(".//{*}cNvPr")).get("descr")=="FAKE"
+                pic=next(a.iterfind(".//{*}blip"))
+                target=rels(z,drawing)[pic.get(rid+"embed")]
+                seen.add(target)
+                assert pixels(z.read(target))==pixels(raw)
+                coords=[]
+                for node in a[:2]:
+                    col,dx,row,dy=[int(t.text) for t in node]
+                    assert col>=c and row>=r
+                    coords.append((sum(widths[j] for j in range(c,col))+dx/9525,
+                                   sum(heights[j] for j in range(r,row))+dy/9525))
+                assert (int(a[0][0].text),int(a[0][2].text))==(c,r)
+                (x1,y1),(x2,y2)=coords
+                got=(x1,y1,x2,y2,x2-x1,y2-y1)
+                want=(x,y,x+w,y+h,w,h)
+                error=max(abs(v-t) for v,t in zip(got,want))
+                assert error<=1,(path.name,i,got,want)
+                errors.append(error)
+        assert len(seen)==media
+    print(f"PASS Calc {path.stem}，{len(expected)} 表 {len(errors)} 图 {media} 媒体，内部引用、像素、锚点与尺寸，最大误差 {max(errors):.3f} px")
+
+
+def images(expected, example, run, sample):
+    def create(name, html, grid, stats):
+        src=example(name,html)
+        path=src.with_suffix(".xls")
+        report=run(src,path,"--force")
+        assert stats in report,report
+        expected[path]=grid
+        return path
+
+    png=picture("PNG",(24,16),"red")
+    jpg=picture("JPEG",(20,24),"green")
+    gif=picture("GIF",(32,20),"blue")
+    noise=picture("PNG",(72,72),"noise")
+    pictures=create("pictures",
+        "<table><caption>FAKE1</caption><tr><th>FAKE<th>IMG<th>IMG<tr><td>1<td>"+
+        img(png,fold="\n")+img(jpg,"jpeg",fold="\r\n")+"<td>"+img(gif,"gif")+"<tr><td>2<td>"+img(noise)+
+        "</table><table><caption>FAKE2</caption><tr><th>FAKE<th>IMG<tr><td>3<td>"+img(png)+"</table>",
+        [("FAKE1",[["FAKE","IMG","IMG"],["1","",""],["2","",""]],[]),
+         ("FAKE2",[["FAKE","IMG"],["3",""]],[])],
+        "5 张图片已嵌入（4 份媒体），0 张图片未嵌入")
+    unpack_art(pictures,[png,jpg,gif,noise])
+    print("PASS PNG 每 76 字符 LF 折行、JPEG 每 76 字符 CRLF 折行，5 张嵌入、4 份媒体")
+    data_uris(create)
+    wide=picture("PNG",(200,90),"orange")
+    big=picture("PNG",(1184,400),"green")
+    trans=picture("GIF",(32,20),"red",transparency=0)
+    mixed=create("mixed",
+        "<table><tr><td rowspan=2 colspan=2>"+img(wide)+"<td>FAKE"+img(trans,"gif")+
+        "正文<tr><td>X<tr><td>"+img(big)+"</table>",
+        [("Table1",[["","","FAKE正文"],["","","X"],[""]],["A1:B2"])],
+        "3 张图片已嵌入（3 份媒体）")
+    animated=picture("GIF",(12,12),"blue",save_all=True,append_images=[Image.new("RGB",(12,12),"red")])
+    bad=bytearray(png)
+    size=int.from_bytes(bad[33:37],"big")
+    bad[41+size-1]^=1
+    bad[41+size:45+size]=zlib.crc32(bad[37:41+size]).to_bytes(4,"big")
+    invalid=[img(jpg[:-12]+jpg[-2:],"jpeg"),img(png[:-5]),img(jpg[:-2],"jpeg"),img(bytes(bad)),img(png,"jpeg"),
+             img(gif[:-2],"gif"),'<img alt="FAKE" src="data:image/png;base64,AA@=">',
+             img(animated,"gif"),img(png,"webp"),'<img alt="FAKE" src="example.png">',
+             '<img alt="FAKE" src="https://example.invalid/FAKE.png">',
+             img(b"x"*(2*1024*1024+1))]
+    create("fallback","<table><tr><td>A"+"".join(invalid)+"B</table>",
+           [("Table1",[["A"+"[图片: FAKE]"*len(invalid)+"B"]],[])],
+           "12 张图片未嵌入（损坏 7，不支持 2，外部 2，超限 1）")
+    create("limits","<table><tr><td>"+img(png)*9+"</table>",
+           [("Table1",[["[图片: FAKE]"]],[])],
+           "8 张图片已嵌入（1 份媒体），1 张图片未嵌入（损坏 0，不支持 0，外部 0，超限 1）")
+
+    limit=2*1024*1024
+    exact=img(sized_png(png,limit),fold="\r\n")
+    extra=img(sized_png(png,limit+1),fold="\n")
+    charset=exact.replace(";base64,", ";charset=utf-8;base64,")
+    src=example("folded-limit","<table><tr><td>"+exact+extra+charset+"</table>")
+    out=run(src,src.with_suffix(".xls"),"--force")
+    assert "1 张图片已嵌入（1 份媒体），2 张图片未嵌入（损坏 0，不支持 1，外部 0，超限 1）" in out,out
+
+    # Count limits, with tiny repeated pixels so this stays a small test.
+    rows="<tr>"+("<td>"+img(png)*5)*10
+    block="<table>"+rows*10+"</table>"
+    src=example("image-count",block*2+"<table><tr><td>"+img(png)+"</table>")
+    out=run(src,src.with_suffix(".xls"),"--force")
+    assert "1000 张图片已嵌入（1 份媒体），1 张图片未嵌入" in out and "超限 1" in out
+    print("PASS 8 图/格、500 图/表、1000 图/簿与 2 MiB 文件限额")
+    def inspect():
+        check_export(pictures,[[(1,1,4,4,24,16,png),(1,1,32,4,20,24,jpg),(2,1,4,4,32,20,gif),
+                                 (1,2,4,4,72,72,noise)],[(1,1,4,4,24,16,png)]],4)
+        check_export(mixed,[[(0,0,4,4,200,90,wide),(2,0,4,28,32,20,trans),
+                              (0,2,4,4,584,197,big)]],3)
+        with ZipFile(sample.with_suffix(".xlsx")) as z:
+            assert pixels(z.read("xl/media/image1.png"))==((1,1),bytes((255,0,0,255)))
+    return inspect

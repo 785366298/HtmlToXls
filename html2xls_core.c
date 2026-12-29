@@ -3,7 +3,7 @@
 typedef unsigned char Byte;
 typedef struct { const Byte *start, *end; } Slice;
 typedef struct {
-    Slice name, alt, colspan, rowspan;
+    Slice name, alt, src, colspan, rowspan;
     bool closing, self_closing;
 } Tag;
 typedef struct {
@@ -11,6 +11,7 @@ typedef struct {
     Sheet *sheet;
     Text title, heading;
     Text *outside;
+    unsigned svg_depth;
 } Parser;
 
 static bool fail(Book *b, const char *message) {
@@ -125,7 +126,7 @@ static uint32_t entity(const Byte **at, const Byte *end) {
     if (p < end && *p == ';') {
         static const struct { const char *key; uint16_t code; } names[] = {
             {"amp",'&'}, {"lt",'<'}, {"gt",'>'}, {"quot",'"'}, {"apos",39},
-            {"nbsp",32}, {"ensp",32}, {"emsp",32}, {"copy",169}, {"reg",174},
+            {"nbsp",0xa0}, {"ensp",0x2002}, {"emsp",0x2003}, {"copy",169}, {"reg",174},
             {"hellip",0x2026}, {"mdash",0x2014}, {"ndash",0x2013}
         };
         for (size_t i=0; i<sizeof(names)/sizeof(*names); ++i) {
@@ -150,36 +151,261 @@ static bool content(Book *b, Text *t, Slice s, bool cell) {
     return true;
 }
 
-static bool image(Parser *p, Slice alt) {
-    Book *b = &p->book;
-    Text *v = &p->sheet->value;
-    if (!append(b,v,'[',true) || !append(b,v,0x56fe,true) ||
-        !append(b,v,0x7247,true)) return false;
-    if (alt.start) {
-        Text a = {0};
-        bool ok = content(b, &a, alt, true);
-        if (ok && a.len) {
-            ok = append(b,v,':',true) && append(b,v,' ',true);
-            for (size_t i=0; ok && i<a.len; ++i) ok = append(b,v,a.data[i],true);
-        }
-        free(a.data);
-        if (!ok) return false;
-    }
-    b->result->images++;
-    return append(b,v,']',true);
+#include "image_codec.h"
+
+static bool uri_space(unsigned c) {
+    return c==' ' || c=='\t' || c=='\r' || c=='\n';
 }
 
-/* Width in approximate half-width characters. Count each surrogate pair once. */
-static uint16_t width(const Text *t) {
-    unsigned w = 0;
-    for (size_t i=0; i<t->len && w<64; ++i) {
-        unsigned c = t->data[i];
-        if (c >= 0xdc00 && c <= 0xdfff) continue;
-        w += (c >= 0x1100 && (c <= 0x115f || (c >= 0x2e80 && c <= 0xa4cf) ||
-              (c >= 0xac00 && c <= 0xdfff) || (c >= 0xf900 && c <= 0xfaff) ||
-              (c >= 0xfe10 && c <= 0xfe6f) || (c >= 0xff01 && c <= 0xff60))) ? 2 : 1;
+/* Decode attribute references once, including punctuation and padding.
+   Non-ASCII entities must never turn into valid Base64 bytes or spaces. */
+static Byte uri_char(Slice *src) {
+    Byte c=*src->start++;
+    if (c!='&') return c;
+    if (src->end-src->start>=4 && !memcmp(src->start,"Tab;",4)) {
+        src->start+=4;
+        return '\t';
     }
-    return (uint16_t)(w > 62 ? 64 : w+2);
+    if (src->end-src->start>=8 && !memcmp(src->start,"NewLine;",8)) {
+        src->start+=8;
+        return '\n';
+    }
+    uint32_t code=entity(&src->start,src->end);
+    return code>127 ? '?' : (Byte)code;
+}
+
+/* Keep the single-line fast path. Bound only the compacted payload, then
+   use the same strict decoder for length, alphabet and padding checks. */
+static ImageStatus image_payload(Book *b, Slice src, Media *m) {
+    const Byte *q=src.start;
+    while (q<src.end && *q!='&' && !uri_space(*q)) ++q;
+    if (q==src.end) return decode64(b,src,m);
+    size_t capacity=(size_t)(src.end-src.start);
+    if (capacity>MAX_BASE64_CHARS) capacity=MAX_BASE64_CHARS;
+    Byte *compact=malloc(capacity);
+    if (!compact) return NO_MEMORY;
+    size_t n=0;
+    while (src.start<src.end) {
+        Byte c=uri_char(&src);
+        if (uri_space(c)) continue;
+        if (n==capacity) { free(compact); return LIMIT; }
+        compact[n++]=c;
+    }
+    ImageStatus status=decode64(b,(Slice){compact,compact+n},m);
+    free(compact);
+    return status;
+}
+
+static ImageStatus image_source(Book *b, Sheet *s, Slice src, Media *m) {
+    if (!src.start) return UNSUPPORTED;
+    while (src.start<src.end && uri_space(src.end[-1])) --src.end;
+    /* Longest supported header including its comma. Classify the source
+       before allocating or applying the Base64 size limit. */
+    Byte header[sizeof("data:image/jpeg;base64,")-1];
+    size_t n=0;
+    while (src.start<src.end && n<sizeof(header)) {
+        Byte c=uri_char(&src);
+        if (!n && uri_space(c)) continue;
+        header[n++]=c;
+        if (c==',') break;
+    }
+    if (!n) return UNSUPPORTED;
+    if (n<5 || !equal((Slice){header,header+5},"data:")) return EXTERNAL;
+    if (b->result->embedded>=1000 || s->image_count>=500 || s->in_cell_images>=MAX_CELL_IMAGES)
+        return LIMIT;
+    bool comma=header[n-1]==',';
+    Slice prefix={header+5,header+n-comma};
+    bool png=equal(prefix,"image/png;base64"), jpeg=equal(prefix,"image/jpeg;base64");
+    if (!png && !jpeg && !equal(prefix,"image/gif;base64")) return UNSUPPORTED;
+    if (!comma) return BAD;
+    ImageStatus status=image_payload(b,src,m);
+    if (status!=GOOD) return status;
+    m->format=jpeg ? 5 : 6;
+    return png ? png_info(b,m) : jpeg ? jpeg_info(b,m) : gif_info(b,m);
+}
+
+static ImageStatus embed(Book *b, Sheet *s, Slice src, Text *alt) {
+    Media media={0};
+    ImageStatus status=image_source(b,s,src,&media);
+    if (status!=GOOD) { free(media.data); return status; }
+    size_t id=0;
+    while (id<b->media_count) {
+        const Media *old=&b->media[id];
+        if (old->size==media.size && !memcmp(old->data,media.data,media.size)) break;
+        ++id;
+    }
+    if (id==b->media_count) {
+        if (media.size>MAX_TOTAL-b->media_bytes) { free(media.data); return LIMIT; }
+        Media *list=reserve(b->media,&b->media_capacity,id+1,sizeof(*list));
+        if (!list) { free(media.data); return NO_MEMORY; }
+        b->media=list;
+        b->media_bytes+=media.size;
+        b->media[b->media_count++]=media;
+        b->result->unique_media=(uint32_t)b->media_count;
+    } else free(media.data);
+    Image *list=reserve(s->images,&s->image_capacity,s->image_count+1,sizeof(*list));
+    if (!list) return NO_MEMORY;
+    s->images=list;
+    s->images[s->image_count++]=(Image){.media=(uint32_t)id,.alt=alt->data,.alt_len=(uint16_t)alt->len};
+    alt->data=NULL;
+    ++b->media[id].refs;
+    ++s->in_cell_images;
+    ++b->result->embedded;
+    return GOOD;
+}
+static bool image(Parser *p, Slice alt, Slice src) {
+    Book *b=&p->book;
+    HtxResult *r=b->result;
+    if (r->images==UINT32_MAX) return fail(b,"图片计数超出上限");
+    ++r->images;
+    Text a={0}, *v=&p->sheet->value;
+    if (alt.start && !content(b,&a,alt,true)) { free(a.data); return false; }
+    ImageStatus status=embed(b,p->sheet,src,&a);
+    if (status==GOOD) return true;
+    if (status==NO_MEMORY) { free(a.data); return fail(b,MEMORY_ERROR); }
+    if (status==LIMIT) ++r->image_over_limit;
+    else if (status==EXTERNAL) ++r->image_external;
+    else if (status==UNSUPPORTED) ++r->image_unsupported;
+    else ++r->image_bad;
+    ++r->not_embedded;
+    bool ok=append(b,v,'[',true) && append(b,v,0x56fe,true) && append(b,v,0x7247,true);
+    if (ok && a.len) {
+        ok=append(b,v,':',true) && append(b,v,' ',true);
+        for (size_t i=0;ok && i<a.len;++i) ok=append(b,v,a.data[i],true);
+    }
+    free(a.data);
+    return ok && append(b,v,']',true);
+}
+
+/* Width in tenths of a digit, before font weight and cell padding. */
+static unsigned width(const Text *t) {
+    unsigned n=0;
+    for (size_t i=0;i<t->len;++i) {
+        unsigned c=t->data[i];
+        if ((c>=0xdc00 && c<=0xdfff) || (c>=0x300 && c<=0x36f) ||
+            c==0x200d || (c>=0xfe00 && c<=0xfe0f)) continue;
+        if ((c>=0x1100 && c<=0x115f) || (c>=0x2e80 && c<=0xa4cf) ||
+            (c>=0xac00 && c<=0xdbff) || (c>=0xf900 && c<=0xfaff) ||
+            (c>=0xfe10 && c<=0xfe6f) || (c>=0xff01 && c<=0xff60)) n+=20;
+        else if (c=='W' || c=='@') n+=19;
+        else if (c=='M' || c=='m') n+=17;
+        else if (c=='w' || (c>='A' && c<='Z')) n+=14;
+        else n+=10;
+    }
+    return n;
+}
+
+static unsigned text_units(const Book *b, const Sheet *s, const Cell *c) {
+    if (!c->id) return 0;
+    unsigned n=b->strings[c->id-1].width;
+    return ((s->bold && !c->row ? (n*112+99)/100 : n)+9)/10;
+}
+static unsigned minimum(unsigned a, unsigned b) { return a<b ? a : b; }
+static unsigned maximum(unsigned a, unsigned b) { return a>b ? a : b; }
+
+/* Arial 10 on Calc at 96 dpi uses 111 twips per digit. Use the final grid
+   for both endpoints, including when an anchor spans several merged cells. */
+static unsigned col_pixels(const Sheet *s, unsigned col) {
+    return (111*s->widths[col]+7)/15;
+}
+static void endpoint(const Sheet *s, const Cell *c, unsigned x, unsigned y, uint16_t *a) {
+    unsigned col=c->col, row=c->row;
+    while (col<c->right && x>=col_pixels(s,col)) x-=col_pixels(s,col++);
+    while (row<c->bottom && y>=s->heights[row]) y-=s->heights[row++];
+    unsigned w=col_pixels(s,col), h=s->heights[row];
+    a[0]=(uint16_t)col; a[1]=(uint16_t)minimum(1023,(x*1024+w/2)/w);
+    a[2]=(uint16_t)row; a[3]=(uint16_t)minimum(255,(y*256+h/2)/h);
+}
+static unsigned pack(const Book *b, Sheet *s, Cell *c, unsigned width_px,
+                     unsigned top, unsigned max_height, bool place) {
+    unsigned x=4, y=top+4, line=0;
+    for (unsigned i=0;i<c->image_count;++i) {
+        Image *im=&s->images[c->first_image+i];
+        const Media *m=&b->media[im->media];
+        unsigned w=m->width, h=m->height;
+        if (w>width_px-8) {
+            h=maximum(1,(unsigned)(((uint64_t)h*(width_px-8)+w/2)/w));
+            w=width_px-8;
+        }
+        if (h>max_height) {
+            w=maximum(1,(unsigned)(((uint64_t)w*max_height+h/2)/h));
+            h=max_height;
+        }
+        if (x+w+4>width_px) { x=4; y+=line+4; line=0; }
+        if (place) {
+            endpoint(s,c,x,y,im->anchor+1);
+            endpoint(s,c,x+w,y+h,im->anchor+5);
+            if (im->anchor[1]==im->anchor[5] && im->anchor[2]>=im->anchor[6])
+                ++im->anchor[6];
+            if (im->anchor[3]==im->anchor[7] && im->anchor[4]>=im->anchor[8])
+                ++im->anchor[8];
+        }
+        x+=w+4; line=maximum(line,h);
+    }
+    return y+line+4;
+}
+static bool layout_sheet(Book *b, Sheet *s) {
+    if (!s->rows) return true;
+    s->heights=malloc(s->rows*sizeof(*s->heights));
+    if (!s->heights) return fail(b,MEMORY_ERROR);
+    for (unsigned r=0;r<s->rows;++r) s->heights[r]=!r && s->bold ? 32 : 24;
+    for (unsigned j=0;j<s->cols;++j) s->widths[j]=4;
+    size_t merge=0;
+    for (size_t i=0;i<s->count;++i) {
+        Cell *c=&s->cells[i];
+        c->right=c->col; c->bottom=c->row;
+        if (merge<s->nmerge && s->merges[merge].top==c->row && s->merges[merge].left==c->col) {
+            c->right=s->merges[merge].right;
+            c->bottom=s->merges[merge++].bottom;
+        }
+        if (c->id || c->image_count || c->right!=c->col || c->bottom!=c->row)
+            for (unsigned j=c->col;j<=c->right;++j) if (s->widths[j]<8) s->widths[j]=8;
+    }
+    /* Size unmerged columns first. Merges only contribute the remaining deficit. */
+    for (unsigned pass=0;pass<2;++pass) for (size_t i=0;i<s->count;++i) {
+        Cell *c=&s->cells[i];
+        if ((c->right!=c->col)!=pass) continue;
+        unsigned want=text_units(b,s,c)+3, pixels=4, have=0;
+        for (unsigned k=0;k<c->image_count;++k)
+            pixels+=b->media[s->images[c->first_image+k].media].width+4;
+        want=maximum(want,(pixels*15+110)/111);
+        for (unsigned j=c->col;j<=c->right;++j) have+=s->widths[j];
+        while (want>have) {
+            unsigned before=have;
+            for (unsigned j=c->col;j<=c->right && want>have;++j) {
+                unsigned add=minimum(80-s->widths[j],(want-have+c->right-j)/(c->right-j+1));
+                s->widths[j]+=(uint16_t)add; have+=add;
+            }
+            if (before==have) break;
+        }
+    }
+    for (unsigned pass=0;pass<2;++pass) for (size_t i=0;i<s->count;++i) {
+        Cell *c=&s->cells[i];
+        if (pass && !c->image_count) continue;
+        unsigned chars=0, pixels=0, text=text_units(b,s,c);
+        for (unsigned j=c->col;j<=c->right;++j) {
+            chars+=s->widths[j]; pixels+=col_pixels(s,j);
+        }
+        unsigned lines=(text+chars-4)/(chars-3);
+        c->wrap=lines>1;
+        unsigned rows=c->bottom-c->row+1, limit=rows*544;
+        unsigned want=minimum(limit,lines*((s->bold && !c->row)?32:24));
+        if (c->image_count) {
+            unsigned top=minimum(want,limit-80), cap=limit-top-8;
+            while ((want=pack(b,s,c,pixels,top,cap,false))>limit) cap/=2;
+            if (pass) pack(b,s,c,pixels,top,cap,true);
+        }
+        if (pass || want<=24) continue;
+        unsigned have=0;
+        for (unsigned r=c->row;r<=c->bottom;++r) have+=s->heights[r];
+        while (want>have) {
+            for (unsigned r=c->row;r<=c->bottom && want>have;++r) {
+                unsigned add=minimum(544-s->heights[r],(want-have+c->bottom-r)/(c->bottom-r+1));
+                s->heights[r]+=(uint16_t)add; have+=add;
+            }
+        }
+    }
+    return true;
 }
 
 static bool intern(Book *b, Text *t, uint32_t *id) {
@@ -232,6 +458,7 @@ static bool start_table(Parser *p) {
     Sheet *s = calloc(1,sizeof(*s));
     if (!s) return fail(b,MEMORY_ERROR);
     s->parent = p->sheet;
+    s->index=b->result->sheets+1;
     b->sheets[b->result->sheets++] = p->sheet = s;
     return true;
 }
@@ -261,16 +488,14 @@ static bool end_cell(Parser *p) {
     s->cells = cells;
     uint32_t id;
     if (!intern(b,&s->value,&id)) return false;
-    cells[s->count++] = (Cell){(uint16_t)(s->tr_count-1),(uint16_t)s->col,id};
-    if (id) {
-        uint16_t w = (uint16_t)((b->strings[id-1].width+s->colspan-1)/s->colspan);
-        for (uint32_t j=s->col; j<s->col+s->colspan; ++j)
-            if (w > s->widths[j]) s->widths[j] = w;
-    }
+    cells[s->count++] = (Cell){.row=(uint16_t)(s->tr_count-1),.col=(uint16_t)s->col,.id=id,
+        .first_image=(uint16_t)(s->image_count-s->in_cell_images),.image_count=(uint8_t)s->in_cell_images};
     s->col += s->colspan;
     if (s->cols < s->col) s->cols = s->col;
     s->value.len = 0;
     s->value.space = s->in_cell = false;
+    s->cell_kind = 0;
+    s->in_cell_images=0;
     return true;
 }
 
@@ -300,12 +525,13 @@ static bool start_cell(Parser *p, const Tag *tag) {
     if (row+height > s->rows) s->rows = row+height;
     if (!row && is(tag,"th")) s->bold = true;
     s->colspan = width;
+    s->cell_kind = is(tag,"th") ? 2 : 1;
     s->in_cell = true;
     return true;
 }
 
 /* HTML rowspan=0 extends to the end of the current row group. */
-static void end_group(Sheet *s) {
+static bool end_group(Book *b, Sheet *s, bool implicit_tail) {
     for (unsigned i=0; i<EXCEL_COLS; ++i) {
         if (!s->to_end[i]) continue;
         Merge *m = &s->merges[s->to_end[i]-1];
@@ -313,6 +539,9 @@ static void end_group(Sheet *s) {
         for (unsigned j=m->left; j<=m->right; ++j) s->occupied_until[j] = s->tr_count;
         s->to_end[i] = 0;
     }
+    if (!implicit_tail && s->rows > s->tr_count)
+        return fail(b,"rowspan 不能跨越 thead、tbody 或 tfoot 行组");
+    return true;
 }
 
 static bool table_tag(Parser *p, const Tag *tag) {
@@ -321,8 +550,12 @@ static bool table_tag(Parser *p, const Tag *tag) {
     if (is(tag,"table") || is(tag,"thead") || is(tag,"tbody") || is(tag,"tfoot")) {
         if (s->in_caption) return fail(b,"表格标题未正确结束");
         if (!end_cell(p)) return false;
-        s->in_row = false;
-        end_group(s);
+        s->in_row = false; /* both td and tr may end implicitly */
+        uint8_t group = is(tag,"thead") ? 1 : is(tag,"tbody") ? 2 : is(tag,"tfoot") ? 3 : 0;
+        if (group && tag->closing && s->group != group)
+            return fail(b,"行组结束标签不匹配");
+        if (!end_group(b,s,!group && !s->group)) return false;
+        s->group = tag->closing ? 0 : group;
         if (is(tag,"table")) {
             size_t n = 0;
             for (size_t i=0; i<s->nmerge; ++i) {
@@ -330,18 +563,21 @@ static bool table_tag(Parser *p, const Tag *tag) {
                 if (m.top != m.bottom || m.left != m.right) s->merges[n++] = m;
             }
             s->nmerge = n;
+            if (!layout_sheet(b,s)) return false;
             b->result->rows += s->rows;
             p->sheet = s->parent;
         }
     } else if (is(tag,"caption")) {
-        if (s->in_row || s->in_caption == !tag->closing)
+        if (s->in_row || (tag->closing ? !s->in_caption : s->caption_seen))
             return fail(b,"caption 标签位置不正确");
-        s->in_caption = !tag->closing;
+        if (tag->closing) s->in_caption = false;
+        else { s->in_caption = true; s->caption_seen = true; }
         s->caption.space = s->caption.len != 0;
     } else if (is(tag,"tr")) {
         if (s->in_caption || (tag->closing && !s->in_row))
             return fail(b,"tr 标签位置不正确");
         if (!end_cell(p)) return false;
+        if (!tag->closing && s->in_row) s->in_row = false; /* omitted </tr> */
         s->in_row = !tag->closing;
         if (s->in_row) {
             if (++s->tr_count > EXCEL_ROWS) return fail(b,"超过 .xls 上限 65536 行");
@@ -351,10 +587,13 @@ static bool table_tag(Parser *p, const Tag *tag) {
     } else if (is(tag,"td") || is(tag,"th")) {
         if (!tag->closing) return start_cell(p,tag);
         if (!s->in_cell) return fail(b,"单元格结束标签不匹配");
+        if ((is(tag,"td") && s->cell_kind != 1) ||
+            (is(tag,"th") && s->cell_kind != 2))
+            return fail(b,"td/th 结束标签不匹配");
         return end_cell(p);
     } else if (is(tag,"img") && !tag->closing) {
         if (!s->in_cell) return fail(b,"表格中的图片缺少单元格");
-        return image(p,tag->alt);
+        return image(p,tag->alt,tag->src);
     }
     return true;
 }
@@ -362,6 +601,7 @@ static bool table_tag(Parser *p, const Tag *tag) {
 static bool attribute(Tag *tag, Slice key, Slice value) {
     Slice *slot = NULL;
     if (equal(key,"alt")) slot = &tag->alt;
+    else if (equal(key,"src")) slot = &tag->src;
     else if (equal(key,"colspan")) slot = &tag->colspan;
     else if (equal(key,"rowspan")) slot = &tag->rowspan;
     if (slot) {
@@ -371,13 +611,17 @@ static bool attribute(Tag *tag, Slice key, Slice value) {
     return true;
 }
 
+static bool name_char(unsigned c) {
+    return alpha(c) || (c>='0' && c<='9') || c=='-' || c=='_' || c==':' || c=='.';
+}
 static bool read_tag(const Byte **position, const Byte *end, Tag *tag) {
     const Byte *p = *position+1;
     if (*p == '/') { tag->closing = true; ++p; }
     tag->name.start = p;
-    while (p < end && (alpha(*p) || (*p >= '0' && *p <= '9') ||
-                        *p == '-' || *p == '_' || *p == ':')) ++p;
+    while (p < end && name_char(*p)) ++p;
     tag->name.end = p;
+    if (p < end && !ascii_space(*p) && *p != '>' && *p != '/') return false;
+    if (tag->name.start == tag->name.end) return false;
     for (;;) {
         while (p < end && ascii_space(*p)) ++p;
         if (p == end) return false;
@@ -393,6 +637,7 @@ static bool read_tag(const Byte **position, const Byte *end, Tag *tag) {
             ++p;
         }
         if (first == p) return false;
+        if (tag->closing) return false;
         Slice key = { first,p }, value = { p,p };
         while (p < end && ascii_space(*p)) ++p;
         if (p < end && *p == '=') {
@@ -431,12 +676,20 @@ static bool raw_element(const Byte **position, const Byte *end, Slice name, Slic
             size_t i=0;
             while (i<n && lower(p[i+2]) == lower(name.start[i])) ++i;
             const Byte *q = p+2+n;
+            if (i == n && name_char(*q)) {
+                ++p; /* e.g. </scriptx> is ordinary script text */
+                continue;
+            }
             while (q < end && ascii_space(*q)) ++q;
             if (i == n && q < end && *q == '>') {
                 *body = (Slice){*position,p};
                 *position = q+1;
                 return true;
             }
+            /* A close tag for a raw element is a hard boundary.  Do not
+               search past </script attr> or </style/>, which would swallow
+               subsequent table text. */
+            if (i == n) return false;
         }
         ++p;
     }
@@ -461,11 +714,31 @@ static bool parse(Parser *p, const Byte *cur, const Byte *end) {
             cur += 3;
             continue;
         }
-        if (end-cur >= 2 && cur[0] == '<' && (cur[1] == '!' || cur[1] == '?')) {
-            while (cur < end && *cur != '>') ++cur;
-            if (cur == end) return fail(b,"文档声明未闭合");
-            ++cur;
+        if (end-cur >= 9 && !memcmp(cur,"<![CDATA[",9)) {
+            const Byte *body = cur+9, *q = body;
+            while (end-q >= 3 && !(q[0] == ']' && q[1] == ']' && q[2] == '>')) ++q;
+            if (end-q < 3) return fail(b,"CDATA 未闭合");
+            Text *t = target(p);
+            if (!p->svg_depth || !p->sheet || !p->sheet->in_cell)
+                return fail(b,"仅支持 SVG 单元格中的 CDATA 声明");
+            while (body < q)
+                if (!append(b,t,utf8(&body,q),true)) return false;
+            cur = q+3;
             continue;
+        }
+        if (!p->sheet && !b->result->sheets && end-cur >= 15 &&
+            equal((Slice){cur,cur+9},"<!doctype") && ascii_space(cur[9])) {
+            cur += 10;
+            while (cur<end && ascii_space(*cur)) ++cur;
+            if (end-cur < 5 || !equal((Slice){cur,cur+4},"html"))
+                return fail(b,"仅支持 HTML 文档类型");
+            cur += 4;
+            while (cur<end && ascii_space(*cur)) ++cur;
+            if (cur==end || *cur++!='>') return fail(b,"HTML 文档类型有误");
+            continue;
+        }
+        if (end-cur >= 2 && cur[0] == '<' && (cur[1] == '!' || cur[1] == '?')) {
+            return fail(b,"不支持的文档声明，请移除或改为 HTML 正文");
         }
         bool cell = p->sheet && p->sheet->in_cell;
         if (*cur != '<' || end-cur < 2 || !(alpha(cur[1]) ||
@@ -478,27 +751,41 @@ static bool parse(Parser *p, const Byte *cur, const Byte *end) {
         }
         Tag tag = {0};
         if (!read_tag(&cur,end,&tag)) return fail(b,"HTML 标签或属性引号有误");
+        if (tag.closing && tag.self_closing)
+            return fail(b,"结束标签不能自闭合");
         if (!tag.closing && (is(&tag,"script") || is(&tag,"style") ||
                             is(&tag,"textarea") || is(&tag,"title"))) {
             Slice body;
-            if (!raw_element(&cur,end,tag.name,&body)) return fail(b,"HTML 文本标签未闭合");
+            if (tag.self_closing || !raw_element(&cur,end,tag.name,&body))
+                return fail(b,"script、style 或文本标签未闭合或结束标签有误");
             if (is(&tag,"title") && !p->sheet && !p->title.len &&
                 !content(b,&p->title,body,false)) return false;
             if (is(&tag,"textarea") && target(p) && !content(b,target(p),body,cell)) return false;
             continue;
         }
         if (tag.self_closing && (is(&tag,"table") || is(&tag,"tr") ||
-                                is(&tag,"td") || is(&tag,"th") || is(&tag,"caption")))
+                                is(&tag,"td") || is(&tag,"th") || is(&tag,"caption") ||
+                                is(&tag,"thead") || is(&tag,"tbody") || is(&tag,"tfoot")))
             return fail(b,"表格标签不能自闭合");
+        if (p->svg_depth && (is(&tag,"td") || is(&tag,"th") || is(&tag,"tr") ||
+            is(&tag,"table") || is(&tag,"thead") || is(&tag,"tbody") || is(&tag,"tfoot")))
+            return fail(b,"单元格内 SVG 未闭合");
         if (is(&tag,"br") && !tag.closing && target(p)) {
             if (!append(b,target(p),' ',cell)) return false;
         } else if (is(&tag,"table") && !tag.closing) {
             if (!start_table(p)) return false;
         } else if (p->sheet) {
+            if (is(&tag,"svg") && !tag.self_closing) {
+                if (tag.closing) {
+                    if (!p->svg_depth) return fail(b,"SVG 结束标签不匹配");
+                    --p->svg_depth;
+                } else ++p->svg_depth;
+            }
             if (!table_tag(p,&tag)) return false;
         } else if (is(&tag,"h1")) {
             p->outside = tag.closing || p->heading.len ? NULL : &p->heading;
-        } else if (is(&tag,"table") || is(&tag,"td") || is(&tag,"th") || is(&tag,"tr")) {
+        } else if (is(&tag,"table") || is(&tag,"td") || is(&tag,"th") || is(&tag,"tr") ||
+                   is(&tag,"caption") || is(&tag,"thead") || is(&tag,"tbody") || is(&tag,"tfoot")) {
             return fail(b,"表格标签不匹配");
         }
     }
@@ -527,17 +814,33 @@ static unsigned clean(uint16_t *out, const Text *t) {
     }
     return prefix(out,n);
 }
-static unsigned fold(unsigned c) {
-    if ((c >= 0xc0 && c <= 0xde && c != 0xd7) ||
-        (c >= 0x391 && c <= 0x3ab && c != 0x3a2) ||
-        (c >= 0x410 && c <= 0x42f) || (c >= 0xff21 && c <= 0xff3a)) return c+32;
-    return lower(c);
-}
-static bool same_name(const Sheet *a, const Sheet *b) {
-    if (a->name_len != b->name_len) return false;
-    for (unsigned i=0; i<a->name_len; ++i)
-        if (fold(a->name[i]) != fold(b->name[i])) return false;
-    return true;
+#include "unicode_fold.h"
+static unsigned folded_name(const Sheet *s, unsigned *key) {
+    unsigned n=0;
+    for (unsigned i=0;i<s->name_len;++i) {
+        unsigned cp=s->name[i];
+        if (cp>=0xd800 && cp<=0xdbff)
+            cp=0x10000+((cp-0xd800)<<10)+(s->name[++i]-0xdc00);
+        size_t lo=0, hi=sizeof(folds)/sizeof(*folds);
+        while (lo<hi) {
+            size_t mid=(hi+lo)/2;
+            if (folds[mid].last<cp) lo=mid+1; else hi=mid;
+        }
+        if (lo<sizeof(folds)/sizeof(*folds) && folds[lo].first<=cp &&
+            (cp-folds[lo].first)%folds[lo].step==0) {
+            key[n++]=cp+folds[lo].delta;
+            continue;
+        }
+        lo=0; hi=sizeof(expansions)/sizeof(*expansions);
+        while (lo<hi) {
+            size_t mid=(hi+lo)/2;
+            if (expansions[mid].code<cp) lo=mid+1; else hi=mid;
+        }
+        if (lo<sizeof(expansions)/sizeof(*expansions) && expansions[lo].code==cp) {
+            for (unsigned j=0;j<3 && expansions[lo].map[j];++j) key[n++]=expansions[lo].map[j];
+        } else key[n++]=cp;
+    }
+    return n;
 }
 /* A name can already have a numbered suffix. Check every candidate against
    all assigned names, but resume a duplicate base at its next unused number. */
@@ -547,11 +850,15 @@ typedef struct {
 } NameSlot;
 
 static NameSlot *find_name(NameSlot *slots, size_t mask, const Sheet *s) {
+    unsigned key[NAME_LIMIT*3], other[NAME_LIMIT*3];
+    unsigned n=folded_name(s,key);
     uint32_t hash = 2166136261u;
-    for (unsigned i=0; i<s->name_len; ++i)
-        hash = (hash ^ fold(s->name[i]))*16777619u;
+    for (unsigned i=0; i<n; ++i) hash = (hash ^ key[i])*16777619u;
     size_t k = hash & mask;
-    while (slots[k].owner && !same_name(slots[k].owner,s)) k = (k+1) & mask;
+    while (slots[k].owner) {
+        if (folded_name(slots[k].owner,other)==n && !memcmp(key,other,n*sizeof(*key))) break;
+        k = (k+1) & mask;
+    }
     return &slots[k];
 }
 
@@ -605,6 +912,9 @@ static void release(Parser *p) {
         Sheet *s = b->sheets[i];
         free(s->cells);
         free(s->merges);
+        for (size_t j=0;j<s->image_count;++j) free(s->images[j].alt);
+        free(s->images);
+        free(s->heights);
         free(s->value.data);
         free(s->caption.data);
         free(s);
@@ -613,6 +923,8 @@ static void release(Parser *p) {
     free(b->sheets);
     free(b->strings);
     free(b->heads);
+    for (size_t i=0; i<b->media_count; ++i) free(b->media[i].data);
+    free(b->media);
     free(p->title.data);
     free(p->heading.data);
 }
@@ -626,6 +938,11 @@ bool htx_convert(const void *html, size_t size, HtxWrite write_bytes,
     if (!html || !size) return fail(b,"未找到 HTML 表格（空文件）");
     if (!write_bytes || size > PTRDIFF_MAX) return fail(b,"输入参数无效");
     bool ok = parse(&parser,html,(const Byte *)html+size);
+    if (!ok && parser.sheet && parser.sheet->in_cell) {
+        result->error_sheet=parser.sheet->index;
+        result->error_row=parser.sheet->tr_count;
+        result->error_col=parser.sheet->col+1;
+    }
     if (ok) ok = sheet_names(&parser) && write_xls(b,write_bytes,context);
     release(&parser);
     return ok;

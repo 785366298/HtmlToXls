@@ -13,18 +13,24 @@
 
 #define PATH_CAP 32768
 #define DONE_MESSAGE (WM_APP+1)
-#define TITLE L"HtmlToXls v1.0"
-enum { PICK = 101, SAVE, START };
+#define TITLE L"HtmlToXls v1.1"
+#define STAGE_MESSAGE (WM_APP+2)
+enum { PICK = 101, SAVE, START, OUTPUT };
 
 typedef struct {
     wchar_t input[PATH_CAP], output[PATH_CAP], temp[PATH_CAP];
     wchar_t message[512];
-    bool force;
+    bool force, saving;
+    HWND window;
+    WPARAM id;
 } Job;
 static Job job;
 static wchar_t selected[PATH_CAP];
 static HWND input_box, output_box, pick_button, save_button, start_button, status;
-static HFONT font;
+static HWND input_label, output_label, hint;
+static HFONT font, heading_font;
+static UINT dpi=96;
+static HANDLE thread;
 static HINSTANCE instance;
 static bool working;
 
@@ -54,6 +60,14 @@ static size_t directory_length(const wchar_t *path) {
 static bool file_write(void *out, const void *buf, size_t n) {
     DWORD actual;
     return WriteFile(out,buf,(DWORD)n,&actual,NULL) && actual == n;
+}
+
+static bool save_bytes(void *out, const void *buf, size_t n) {
+    if (job.window && !job.saving) {
+        job.saving=true;
+        PostMessageW(job.window,STAGE_MESSAGE,job.id,1);
+    }
+    return file_write(out,buf,n);
 }
 
 static const char *destination(Job *j, HANDLE in) {
@@ -107,7 +121,8 @@ static const char *convert_open(Job *j, HANDLE in, HtxResult *result) {
         free(data);
         return "无法在输出目录创建临时文件";
     }
-    if (!htx_convert(data,n,file_write,out,result)) error = result->error;
+    if (j->window) PostMessageW(j->window,STAGE_MESSAGE,j->id,0);
+    if (!htx_convert(data,n,save_bytes,out,result)) error = result->error;
     free(data);
     if (!error && !FlushFileBuffers(out)) error = "写入磁盘失败";
     if (!CloseHandle(out) && !error) error = "关闭临时文件失败";
@@ -128,47 +143,93 @@ static int convert(Job *j) {
         CloseHandle(in);
     }
     if (error) {
-        wchar_t *p = copy(j->message,L"转换失败：");
-        if (!MultiByteToWideChar(CP_UTF8,0,error,-1,p,500)) copy(p,L"文件处理出错");
+        wchar_t *p=copy(j->message,L"转换失败");
+        if (result.error_row) {
+            p=number(copy(p,L"  第 "),result.error_sheet);
+            p=number(copy(p,L" 表，第 "),result.error_row);
+            p=number(copy(p,L" 行，第 "),result.error_col);
+            p=copy(p,L" 列附近");
+        }
+        p=copy(p,L"\r\n");
+        if (!MultiByteToWideChar(CP_UTF8,0,error,-1,p,(int)(510-(p-j->message)))) copy(p,L"文件处理出错");
         return 1;
     }
-    wchar_t *p = number(copy(j->message,L"转换成功："),result.sheets);
-    p = number(copy(p,L" 张表，"),result.rows);
-    p = number(copy(p,L" 行，"),result.images);
-    copy(p,L" 张图片未嵌入");
+    wchar_t *p=number(copy(j->message,L"转换成功  ·  "),result.sheets);
+    p=number(copy(p,L" 张表，"),result.rows);
+    p=number(copy(p,L" 行，"),result.unique_media);
+    p=number(copy(p,L" 份媒体\r\n已嵌入 "),result.embedded);
+    p=number(copy(p,L" 张，未嵌入 "),result.not_embedded);
+    p=copy(p,L" 张");
+    if (result.not_embedded) {
+        p=number(copy(p,L"（损坏 "),result.image_bad);
+        p=number(copy(p,L"，不支持 "),result.image_unsupported);
+        p=number(copy(p,L"，外部 "),result.image_external);
+        p=number(copy(p,L"，超限 "),result.image_over_limit);
+        copy(p,L"）");
+    }
     return 0;
 }
 
 static DWORD WINAPI worker(void *window) {
-    int code = convert(&job);
-    PostMessageW((HWND)window,DONE_MESSAGE,(WPARAM)code,0);
+    int code=convert(&job);
+    /* Notification is a fast path. The UI timer owns the same completion
+       check, including if this post fails or beats the thread's exit. */
+    (void)PostMessageW((HWND)window,DONE_MESSAGE,job.id,0);
     return (DWORD)code;
 }
+static void ready(void) {
+    EnableWindow(start_button,!working && GetWindowTextLengthW(input_box)>0 &&
+                 GetWindowTextLengthW(output_box)>0);
+}
 static void busy(bool active) {
-    working = active;
+    working=active;
     EnableWindow(pick_button,!active);
     EnableWindow(save_button,!active);
     EnableWindow(output_box,!active);
-    EnableWindow(start_button,!active);
     SetWindowTextW(start_button,active ? L"正在转换…" : L"开始转换");
+    ready();
+}
+static void complete(HWND hwnd, WPARAM id) {
+    if (!working || id!=job.id || !thread || WaitForSingleObject(thread,0)!=WAIT_OBJECT_0) return;
+    KillTimer(hwnd,job.id);
+    CloseHandle(thread);
+    thread=NULL;
+    SetWindowTextW(status,job.message);
+    busy(false);
+}
+static bool path_ok(LPCWSTR s, bool output) {
+    size_t n=length(s);
+    if (!n || n>=PATH_CAP || *s=='-' || (*s=='/' && s[1]!='/')) return false;
+    if (!output) return true;
+    return n>directory_length(s)+4 && s[n-4]=='.' && (s[n-3]=='x' || s[n-3]=='X') &&
+        (s[n-2]=='l' || s[n-2]=='L') && (s[n-1]=='s' || s[n-1]=='S');
 }
 static void start(HWND hwnd) {
+    if (working) return;
     if (!GetWindowTextW(input_box,job.input,PATH_CAP) ||
-        !GetWindowTextW(output_box,job.output,PATH_CAP)) {
-        SetWindowTextW(status,L"请选择 HTML 文件并填写输出路径。");
+        !GetWindowTextW(output_box,job.output,PATH_CAP) ||
+        !path_ok(job.input,false) || !path_ok(job.output,true)) {
+        SetWindowTextW(status,L"请检查路径，输出文件名应以 .xls 结尾。");
         return;
     }
-    job.force = GetFileAttributesW(job.output) != INVALID_FILE_ATTRIBUTES;
+    job.force=GetFileAttributesW(job.output)!=INVALID_FILE_ATTRIBUTES;
     if (job.force && MessageBoxW(hwnd,L"输出文件已存在，确认覆盖吗？",TITLE,
-                      MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2) != IDYES) {
+                      MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES) {
         SetWindowTextW(status,L"已取消，原文件保留。");
         return;
     }
+    if (!++job.id) ++job.id;
+    job.window=hwnd;
+    job.saving=false;
+    if (!SetTimer(hwnd,job.id,150,NULL)) {
+        SetWindowTextW(status,L"无法启动任务监视，请重试。");
+        return;
+    }
     busy(true);
-    SetWindowTextW(status,L"转换中，请稍候…");
-    HANDLE thread = CreateThread(NULL,0,worker,hwnd,0,NULL);
-    if (thread) CloseHandle(thread);
-    else {
+    SetWindowTextW(status,L"正在读取 HTML 文件…");
+    thread=CreateThread(NULL,0,worker,hwnd,0,NULL);
+    if (!thread) {
+        KillTimer(hwnd,job.id);
         busy(false);
         SetWindowTextW(status,L"无法创建后台线程。");
     }
@@ -186,7 +247,8 @@ static void choose_input(void) {
     }
     copy(selected+dot,L".xls");
     SetWindowTextW(output_box,selected);
-    SetWindowTextW(status,L"已选择文件。图片会替换为文字占位。");
+    ready();
+    SetWindowTextW(status,L"已选择文件。确认输出路径后即可开始。");
 }
 static void browse(HWND hwnd, bool save) {
     OPENFILENAMEW d = {0};
@@ -209,38 +271,102 @@ static void browse(HWND hwnd, bool save) {
     }
 }
 
-static HWND control(HWND parent, LPCWSTR type, LPCWSTR text, DWORD style,
-                    int x, int y, int w, int h, int id) {
-    HWND c = CreateWindowExW(style & ES_AUTOHSCROLL ? WS_EX_CLIENTEDGE : 0,type,text,
-                 WS_CHILD|WS_VISIBLE|style,x,y,w,h,parent,(HMENU)(intptr_t)id,instance,NULL);
-    if (c && font) SendMessageW(c,WM_SETFONT,(WPARAM)font,TRUE);
-    return c;
+static int px(int value) { return (value*(int)dpi+48)/96; }
+static UINT window_dpi(HWND h) {
+    /* Resolve the per-window API at runtime for earlier Windows releases. */
+    typedef UINT (WINAPI *GetDpi)(HWND);
+    GetDpi get_dpi=(GetDpi)GetProcAddress(GetModuleHandleW(L"user32.dll"),"GetDpiForWindow");
+    if (get_dpi && h) return get_dpi(h);
+    HANDLE dc=GetDC(h);
+    if (!dc) return 96;
+    int value=GetDeviceCaps(dc,88);
+    ReleaseDC(h,dc);
+    return value>0 ? (UINT)value : 96;
+}
+static void fonts(void) {
+    HFONT body=CreateFontW(-px(15),0,0,0,400,0,0,0,1,0,0,5,0,L"Microsoft YaHei UI");
+    HFONT strong=CreateFontW(-px(16),0,0,0,600,0,0,0,1,0,0,5,0,L"Microsoft YaHei UI");
+    HWND normal[]={input_box,output_box,pick_button,save_button,hint,status};
+    HWND bold[]={input_label,output_label,start_button};
+    if (body) {
+        for (unsigned i=0;i<sizeof(normal)/sizeof(*normal);++i)
+            SendMessageW(normal[i],WM_SETFONT,(WPARAM)body,TRUE);
+        if (font) DeleteObject(font);
+        font=body;
+    }
+    if (strong) {
+        for (unsigned i=0;i<sizeof(bold)/sizeof(*bold);++i)
+            SendMessageW(bold[i],WM_SETFONT,(WPARAM)strong,TRUE);
+        if (heading_font) DeleteObject(heading_font);
+        heading_font=strong;
+    }
+}
+static void arrange(HWND h) {
+    RECT area;
+    if (!status || !GetClientRect(h,&area) || area.right<px(300) || area.bottom<px(200)) return;
+    int pad=px(24), full=area.right-2*pad, button=px(124);
+    int edit=full-button-px(12), edge=area.right-pad-button;
+    MoveWindow(input_label,pad,px(20),px(144),px(26),TRUE);
+    MoveWindow(hint,pad+px(144),px(21),full-px(144),px(24),TRUE);
+    MoveWindow(input_box,pad,px(52),edit,px(32),TRUE);
+    MoveWindow(pick_button,edge,px(50),button,px(36),TRUE);
+    MoveWindow(output_label,pad,px(104),full,px(26),TRUE);
+    MoveWindow(output_box,pad,px(136),edit,px(32),TRUE);
+    MoveWindow(save_button,edge,px(134),button,px(36),TRUE);
+    MoveWindow(start_button,pad,px(192),px(158),px(42),TRUE);
+    MoveWindow(status,pad,px(252),full,area.bottom-px(260),TRUE);
+}
+static HWND control(HWND parent, LPCWSTR type, LPCWSTR text, DWORD style, int id) {
+    return CreateWindowExW(style & ES_AUTOHSCROLL ? WS_EX_CLIENTEDGE : 0,type,text,
+                 WS_CHILD|WS_VISIBLE|style,0,0,0,0,parent,(HMENU)(intptr_t)id,instance,NULL);
 }
 static bool controls(HWND h) {
-    font = CreateFontW(-17,0,0,0,400,0,0,0,1,0,0,5,0,L"Microsoft YaHei UI");
-    control(h,L"STATIC",L"HTML 文件",0,24,20,540,23,0);
-    input_box = control(h,L"EDIT",L"",ES_AUTOHSCROLL|ES_READONLY,24,49,496,32,0);
-    pick_button = control(h,L"BUTTON",L"选择文件…",WS_TABSTOP,532,48,124,34,PICK);
-    control(h,L"STATIC",L"输出文件（.xls）",0,24,102,540,23,0);
-    output_box = control(h,L"EDIT",L"",WS_TABSTOP|ES_AUTOHSCROLL,24,131,496,32,0);
+    dpi=window_dpi(h);
+    input_label=control(h,L"STATIC",L"HTML 文件",0,0);
+    hint=control(h,L"STATIC",L"可将一个 HTML 文件拖入窗口",SS_RIGHT,0);
+    input_box=control(h,L"EDIT",L"",WS_TABSTOP|ES_AUTOHSCROLL|ES_READONLY,0);
+    pick_button=control(h,L"BUTTON",L"选择文件…",WS_TABSTOP,PICK);
+    output_label=control(h,L"STATIC",L"输出文件（.xls）",0,0);
+    output_box=control(h,L"EDIT",L"",WS_TABSTOP|ES_AUTOHSCROLL,OUTPUT);
+    save_button=control(h,L"BUTTON",L"另存为…",WS_TABSTOP,SAVE);
+    start_button=control(h,L"BUTTON",L"开始转换",WS_TABSTOP|BS_DEFPUSHBUTTON,START);
+    status=control(h,L"STATIC",L"请选择 HTML 文件。\r\n默认保存在原文件旁边，可修改输出路径。",0,0);
+    if (!input_label || !output_label || !hint || !input_box || !output_box ||
+        !pick_button || !save_button || !start_button || !status) return false;
     SendMessageW(output_box,EM_SETLIMITTEXT,PATH_CAP-1,0);
-    save_button = control(h,L"BUTTON",L"另存为…",WS_TABSTOP,532,130,124,34,SAVE);
-    start_button = control(h,L"BUTTON",L"开始转换",WS_TABSTOP|BS_DEFPUSHBUTTON,
-                           24,190,150,42,START);
-    status = control(h,L"STATIC",L"请选择一个 HTML 文件，或把它拖进窗口。",0,24,254,632,52,0);
+    fonts(); arrange(h); ready();
     DragAcceptFiles(h,TRUE);
-    return input_box && output_box && pick_button && save_button && start_button && status;
+    return true;
 }
 static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE:
             return controls(hwnd) ? 0 : -1;
+        case WM_GETMINMAXINFO: {
+            MINMAXINFO *m=(MINMAXINFO *)lp;
+            m->ptMinTrackSize.x=px(592);
+            m->ptMinTrackSize.y=px(382);
+            return 0;
+        }
+        case WM_SIZE:
+            arrange(hwnd);
+            return 0;
+        case WM_DPICHANGED: {
+            RECT *r=(RECT *)lp;
+            dpi=LOWORD(wp);
+            fonts();
+            SetWindowPos(hwnd,NULL,r->left,r->top,r->right-r->left,r->bottom-r->top,
+                         SWP_NOZORDER|SWP_NOACTIVATE);
+            arrange(hwnd);
+            return 0;
+        }
         case WM_COMMAND:
             if (!working) {
                 switch (LOWORD(wp)) {
                     case PICK: browse(hwnd,false); break;
                     case SAVE: browse(hwnd,true); break;
-                    case START: start(hwnd); break;
+                    case OUTPUT: if (start_button) ready(); break;
+                    case START: case IDOK: start(hwnd); break;
                 }
             }
             return 0;
@@ -250,19 +376,25 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (DragQueryFileW(drop,0xffffffffu,NULL,0) != 1 ||
                     DragQueryFileW(drop,0,NULL,0) >= PATH_CAP ||
                     !DragQueryFileW(drop,0,selected,PATH_CAP))
-                    SetWindowTextW(status,L"请一次拖入一个 HTML 文件，路径不能过长。");
+                    SetWindowTextW(status,GetWindowTextLengthW(input_box) ?
+                        L"未更改选择，仍选中原文件。请一次拖入一个路径有效的 HTML 文件。" :
+                        L"尚未选择文件。请一次拖入一个路径有效的 HTML 文件。");
                 else choose_input();
             }
             DragFinish(drop);
             return 0;
         }
+        case STAGE_MESSAGE:
+            if (working && wp==job.id)
+                SetWindowTextW(status,lp ? L"正在保存工作簿…" : L"正在解析表格、处理图片和排版…");
+            return 0;
+        case WM_TIMER:
         case DONE_MESSAGE:
-            busy(false);
-            SetWindowTextW(status,job.message);
+            complete(hwnd,wp);
             return 0;
         case WM_CLOSE:
             if (working) {
-                SetWindowTextW(status,L"正在写入文件，转换结束后即可关闭窗口。");
+                SetWindowTextW(status,L"转换尚未完成，结束后即可关闭窗口。");
                 return 0;
             }
             break;
@@ -273,17 +405,17 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd,msg,wp,lp);
 }
 static int gui(void) {
-    SetProcessDPIAware();
+    dpi=window_dpi(NULL);
     WNDCLASSW cls = {0};
     cls.lpfnWndProc = window_proc;
     cls.hInstance = instance;
     cls.hCursor = LoadCursorW(NULL,IDC_ARROW);
-    cls.hIcon = LoadIconW(NULL,IDI_APPLICATION);
+    cls.hIcon = LoadIconW(instance,(LPCWSTR)1);
     cls.hbrBackground = (HBRUSH)(COLOR_BTNFACE+1);
     cls.lpszClassName = L"HtmlToXlsWindow";
     if (!RegisterClassW(&cls)) return 1;
-    DWORD style = WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX;
-    RECT r = {0,0,680,312};
+    DWORD style = WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_THICKFRAME|WS_MAXIMIZEBOX;
+    RECT r = {0,0,px(680),px(348)};
     if (!AdjustWindowRect(&r,style,FALSE)) return 1;
     HWND h = CreateWindowExW(0,cls.lpszClassName,TITLE,style,CW_USEDEFAULT,CW_USEDEFAULT,
                     r.right-r.left,r.bottom-r.top,NULL,NULL,instance,NULL);
@@ -298,6 +430,7 @@ static int gui(void) {
         }
     }
     if (font) DeleteObject(font);
+    if (heading_font) DeleteObject(heading_font);
     return state < 0 ? 1 : 0;
 }
 static int program(void) {
@@ -306,10 +439,8 @@ static int program(void) {
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(),&argc);
     if (!argv) return 2;
     if (argc == 1) { LocalFree(argv); return gui(); }
-    if (argc == 4 && length(argv[3]) == 7 &&
-        !memcmp(argv[3],L"--force",7*sizeof(wchar_t))) job.force = true;
-    if ((argc != 3 && !job.force) || !argv[1][0] || !argv[2][0] ||
-        length(argv[1]) >= PATH_CAP || length(argv[2]) >= PATH_CAP) {
+    job.force=argc==4 && length(argv[3])==7 && !memcmp(argv[3],L"--force",7*sizeof(wchar_t));
+    if ((argc!=3 && !job.force) || !path_ok(argv[1],false) || !path_ok(argv[2],true)) {
         LocalFree(argv);
         return 2;
     }
