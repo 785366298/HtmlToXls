@@ -1,0 +1,209 @@
+"""Integration fixtures are entirely synthetic (FAKE / example)."""
+from pathlib import Path
+import os
+import subprocess
+import resource
+import tempfile
+
+from verify import (BUILD, ROOT, MAGIC, calc, compare, compare_stress, check_format,
+                    check_stress, workbook, records, u16, u32)
+
+CLI = BUILD/"html2xls_cli"
+BUILD.mkdir(exist_ok=True)
+if not __debug__:
+    raise RuntimeError("Tests require enabled assertions")
+
+
+def run(*args, status=0):
+    p = subprocess.run([CLI, *args], capture_output=True, text=True, timeout=55)
+    assert p.returncode == status, (p.returncode, p.stderr)
+    if status == 1:
+        assert p.stderr
+    return p.stdout+p.stderr
+
+
+def table(value, caption=""):
+    cap = f"<caption>{caption}</caption>" if caption else ""
+    return f"<table>{cap}<tr><td>{value}</td></tr></table>"
+
+
+def example(name, html):
+    src = BUILD/(name+".html")
+    src.write_text(html, encoding="utf-8")
+    return src
+
+
+def validation():
+    with tempfile.TemporaryDirectory(dir=BUILD) as d:
+        t = Path(d)
+        src, dst = t/"样例 FAKE.html", t/"样例 FAKE.xls"
+        src.write_text(table("FAKE"), encoding="utf-8")
+        assert "1 张表" in run(src)
+        original = dst.read_bytes()
+        assert "已存在" in run(src, status=1) and dst.read_bytes() == original
+        for kind in ["same", "hard", "soft"]:
+            alias = t/(kind+".xls")
+            if kind == "hard":
+                os.link(src, alias)
+            elif kind == "soft":
+                alias.symlink_to(src)
+            else:
+                alias = src
+            assert "同一个文件" in run(src, alias, "--force", status=1)
+            assert src.read_text() == table("FAKE")
+        src.write_text(table("example"))
+        run(src, "--force")
+        assert dst.read_bytes() != original
+        run(src, t/"missing"/"out.xls", status=1)
+        run(t/"missing.html", status=1)
+        run(status=2)
+        run(src, dst, "--unknown", status=2)
+        # Simulate a full disk after part of the temporary file is written.
+        def limit_output():
+            resource.setrlimit(resource.RLIMIT_FSIZE, (1024, 1024))
+        dst.write_bytes(original)
+        failure = subprocess.run([CLI, src, dst, "--force"], preexec_fn=limit_output,
+                                 timeout=10, capture_output=True)
+        assert failure.returncode == 1 and "写入" in failure.stderr.decode()
+        assert dst.read_bytes() == original and not list(t.glob(".html2xls-*"))
+        print("PASS 磁盘写入中断，原文件保留且临时文件已清理")
+        dst.unlink()
+        bad = ["", "FAKE no table", "<!--<table></table>-->",
+               "<style><table></table></style><script><table></table></script>",
+               "<table><tr><td>FAKE", table("<script>unclosed"), table("<!--"),
+               "<table><tr><td a='bad\">FAKE</td></tr></table>",
+               "<table><tr><td class='broken>FAKE</td><td id='a'>bad</td></tr></table>",
+               "<table><td>example</td></table>", "<table>FAKE</table>",
+               table("&#xD800;"), table("&#1114112;"), table("FAKE\x00"),
+               table("x"*32768), table("😀"*16384),
+               "<table><tr><td colspan=257>FAKE</td></tr></table>",
+               "<table><tr><td rowspan=-1>FAKE</td></tr></table>",
+               "<table><tr><td colspan=0>FAKE</td></tr></table>",
+               "<table><tr><td rowspan=99999999999999>FAKE</td></tr></table>",
+               "<table><tr><td>F<td rowspan=2>A<tr><td colspan=2>K</table>",
+               "<table><tr>"+"<td>FAKE"*257+"</table>",
+               "<table>"+"<tr>"*65537+"</table>",
+               b"<table><tr><td>\xff</td></tr></table>",
+               b"<table><tr><td>\xf0\x80\x80\x80</td></tr></table>"]
+        for case in bad:
+            src.write_bytes(case if isinstance(case, bytes) else case.encode())
+            message = run(src, dst, status=1)
+            if case == "FAKE no table":
+                assert "未找到" in message
+            if isinstance(case, str) and len(case)>32767 and "xxxx" in case:
+                assert "32767" in message
+            assert not dst.exists() and not list(t.glob(".html2xls-*"))
+            dst.write_bytes(original)
+            run(src, dst, "--force", status=1)
+            assert dst.read_bytes() == original and not list(t.glob(".html2xls-*"))
+            dst.unlink()
+        print(f"PASS CLI 默认输出、同文件/软硬链接、覆盖保护、{len(bad)} 种异常输入及失败清理")
+
+
+def fixtures():
+    expected = {}
+    sample = BUILD/"synthetic.xls"
+    out = run(ROOT/"samples/synthetic.html", sample, "--force")
+    assert "1 张表，3 行，1 张图片未嵌入" in out
+    expected[sample] = [("导出示例", [
+        ["Issuer", "Name", "Type", "QR Code", "UUID", "Note", "Favorite", "Algo",
+         "Digits", "Secret", "Counter", "PIN"],
+        ["Example Corp", "user@example.com", "TOTP", "[图片: 示例二维码]",
+         "00000000-1111-2222-3333-444444444444", "中文备注 & 符号 <测试>", "true",
+         "SHA1", "6", "FAKESECRETEXAMPLE000", "-", "-"],
+        ["", "00123", "HOTP", "", "12345678901234567890", "", "false", "SHA256",
+         "8", "FAKESECRETEXAMPLE111", "42", "0000"]], [])]
+    print(out.strip(), "OLE2", sample.read_bytes()[:8].hex(" ").upper())
+    assert sample.read_bytes()[:8] == MAGIC
+
+    def add(name, html, sheets, images=0):
+        src = example(name, html)
+        out = run(src, "--force")
+        assert f"{len(sheets)} 张表" in out and f"{images} 张图片未嵌入" in out
+        expected[src.with_suffix(".xls")] = sheets
+
+    name = "例"*30
+    html = """\ufeff<meta charset="other"><title>FAKE title</title><h1>FAKE h1</h1>
+    文本<!-- <table></table> --><style>table{}</style><script>'<table>'</script>
+    <TABLE><caption> [FAKE]:*?/\\ </caption>
+    <tr><th ROWSPAN='2'>名<br/>字<th colspan="2">ABC</th><th>空</th></tr>
+    <tr><td><b> 中</b>文&nbsp; &#x1F600; &#123; &amp; &lt; &gt; &quot; &#39; </td>
+    <td> FAKE<script>var s = '</td><td>'</script><style>td</style> <br> example</td><td> </td>
+    <tr><td colspan=2 rowspan=2><img src=x></td><td><img alt=' FAKE &amp;  示例 '/></td>
+    <td>=1+2</td></tr><tr><td>0000</td><td>2026-01-02</td></tr></TABLE>"""
+    html += table("😀", "fake") + table("FAKE", name+"😀尾") + table("FAKE", name+"😀尾")
+    html += table("example") + table("外"+table("内","嵌套")+"部","外层")
+    html += """<table><tbody><tr><td rowspan=0>FAKE<td>1<tr><td>2</tbody>
+               <tbody><tr><td>3<td>4</tbody></table>"""
+    add("multiple", html, [
+        ("FAKE", [["名 字", "ABC", "", "空"], ["", "中文 😀 { & < > \" '", "FAKE example", ""],
+                  ["[图片]", "", "[图片: FAKE & 示例]", "=1+2"], ["", "", "0000", "2026-01-02"]],
+         ["A1:A2", "B1:C1", "A3:B4"]),
+        ("fake (2)", [["😀"]], []), (name, [["FAKE"]], []),
+        (name[:27]+" (2)", [["FAKE"]], []), ("Table5", [["example"]], []),
+        ("外层", [["外部"]], []), ("嵌套", [["内"]], []),
+        ("Table8", [["FAKE", "1"], ["", "2"], ["3", "4"]], ["A1:A2"])], 2)
+    add("heading", "<h1>FAKE <em>测试</em></h1>"+table("  1 < 2 &amp; 3 > 2   "),
+        [("FAKE 测试", [["1 < 2 & 3 > 2"]], [])])
+    add("empty", table("&nbsp;"), [("Table1", [[""]], [])])
+    values = ["x"*4105+"😀FAKE", "例"*32767, "example"*3000+"🌍", "0"*1000, "尾"]
+    add("long", "<table><tr>"+"".join("<td>"+v+"</td>" for v in values)+"</tr></table>",
+        [("Table1", [values], [])])
+    add("duplicates", table("FAKE", "example")+table("2", "example (2)")+
+        table("3", "EXAMPLE")+table("4", "example"),
+        [(name, [[value]], []) for name, value in
+         [("example", "FAKE"), ("example (2)", "2"), ("EXAMPLE (3)", "3"), ("example (4)", "4")]])
+    for path in expected:
+        check_format(path)
+    print("PASS CFB 链、BIFF8 BOF、文本格式、列宽、加粗、冻结窗格、BLANK")
+    calc(expected)
+    for path, sheets in expected.items():
+        compare(path, sheets)
+
+
+def stress():
+    data = [f"FAKE-example-{i:04d}".ljust(1000, "x") for i in range(5000)]
+    src = BUILD/"stress.html"
+    dst = src.with_suffix(".xls")
+    try:
+        with src.open("w", encoding="utf-8") as f:
+            f.write("<table>")
+            for r in range(10000):
+                start = r*20 % len(data)
+                f.write("<tr>"+"".join("<td>"+v+"</td>" for v in data[start:start+20])+"</tr>")
+            f.write("</table>")
+        assert "10000 行" in run(src, "--force")
+        src.unlink()
+        check_stress(dst, data)
+        calc([dst])
+        compare_stress(dst, data)
+        print(f"PASS 10000×20，每格 1000 字符，核对 200000 个位置和文本，DIFAT，{dst.stat().st_size} 字节")
+    finally:
+        src.unlink(missing_ok=True)
+        dst.unlink(missing_ok=True)
+        dst.with_suffix(".xlsx").unlink(missing_ok=True)
+    rows = "<tr><td colspan=2>FAKE</td></tr>"*1050
+    many = example("many", "<table>"+rows+"</table>")
+    run(many, "--force")
+    stream = workbook(many.with_suffix(".xls"))
+    offset, = [u32(v, 0) for k, v in records(stream) if k == 0x85]
+    assert [u16(v, 0) for k, v in records(stream, offset) if k == 0xe5] == [1027, 23]
+    print("PASS 1050 个合并区域分段")
+    edge = example("edge", "<table>"+"<tr>"*65536+"<td colspan=255>FAKE<td>example</table>")
+    run(edge, "--force")
+    stream = workbook(edge.with_suffix(".xls"))
+    off, = [u32(v, 0) for k, v in records(stream) if k == 0x85]
+    cells = [(u16(v, 0), u16(v, 2)) for k, v in records(stream, off) if k == 0xfd]
+    assert cells == [(65535, 0), (65535, 255)]
+    names = example("names", table("FAKE", "example")*2048)
+    run(names, "--force")
+    stream = workbook(names.with_suffix(".xls"))
+    tabs = [v[8:].decode("utf-16le") for k, v in records(stream) if k == 0x85]
+    assert len(set(tabs)) == 2048 and tabs[-1] == "example (2048)"
+    print("PASS 65536 行 × 256 列边界和 2048 张同名表")
+
+
+if __name__ == "__main__":
+    validation()
+    fixtures()
+    stress()

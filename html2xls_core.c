@@ -1,0 +1,632 @@
+#include "internal.h"
+
+typedef unsigned char Byte;
+typedef struct { const Byte *start, *end; } Slice;
+typedef struct {
+    Slice name, alt, colspan, rowspan;
+    bool closing, self_closing;
+} Tag;
+typedef struct {
+    Book book;
+    Sheet *sheet;
+    Text title, heading;
+    Text *outside;
+} Parser;
+
+static bool fail(Book *b, const char *message) {
+    b->result->error = message;
+    return false;
+}
+
+static void *reserve(void *old, size_t *cap, size_t needed, size_t width) {
+    if (needed <= *cap) return old;
+    size_t n = *cap ? *cap : 16;
+    while (n < needed) {
+        if (n > SIZE_MAX/2) return NULL;
+        n *= 2;
+    }
+    if (n > SIZE_MAX/width) return NULL;
+    void *p = realloc(old, n*width);
+    if (p) *cap = n;
+    return p;
+}
+
+static bool ascii_space(unsigned c) {
+    return c == 32 || (c >= 9 && c <= 13);
+}
+static bool space(uint32_t c) {
+    return ascii_space(c) || c == 0xa0 || c == 0x85 || c == 0x1680 ||
+           (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 ||
+           c == 0x202f || c == 0x205f || c == 0x3000;
+}
+static unsigned lower(unsigned c) {
+    return (c >= 'A' && c <= 'Z') ? c+32 : c;
+}
+static bool alpha(unsigned c) {
+    return lower(c) >= 'a' && lower(c) <= 'z';
+}
+static bool equal(Slice s, const char *word) {
+    while (s.start < s.end && *word && lower(*s.start) == (unsigned)*word) {
+        ++s.start;
+        ++word;
+    }
+    return s.start == s.end && !*word;
+}
+static bool is(const Tag *tag, const char *name) {
+    return equal(tag->name, name);
+}
+
+/* Zero signals invalid UTF-8, including embedded NUL and isolated surrogates. */
+static uint32_t utf8(const Byte **at, const Byte *end) {
+    const Byte *p = *at;
+    uint32_t c = *p++;
+    if (c < 128) { *at = p; return c; }
+    if (c < 0xc2 || c > 0xf4) return 0;
+    unsigned count = c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
+    if ((size_t)(end-p) < count) return 0;
+    c &= 0x7f >> (count+1);
+    for (unsigned i=0; i<count; ++i) {
+        if ((*p & 0xc0) != 0x80) return 0;
+        c = (c << 6) | (*p++ & 63);
+    }
+    if ((count == 2 && c < 0x800) || (count == 3 && c < 0x10000) ||
+        (c >= 0xd800 && c <= 0xdfff) || c > 0x10ffff) return 0;
+    *at = p;
+    return c;
+}
+
+static bool append(Book *b, Text *t, uint32_t c, bool cell) {
+    if (space(c)) {
+        t->space = t->len != 0;
+        return true;
+    }
+    if (c < 32 || c == 0xfffe || c == 0xffff)
+        return fail(b, "文本中有无效控制字符");
+    size_t n = t->len + t->space + 1 + (c > 0xffff);
+    if (cell && n > CELL_LIMIT)
+        return fail(b, "单元格超过 Excel 上限 32767 个 UTF-16 字符");
+    uint16_t *data = reserve(t->data, &t->cap, n, sizeof(*data));
+    if (!data) return fail(b, MEMORY_ERROR);
+    t->data = data;
+    if (t->space) data[t->len++] = ' ';
+    t->space = false;
+    if (c > 0xffff) {
+        c -= 0x10000;
+        data[t->len++] = (uint16_t)(0xd800 + (c >> 10));
+        c = 0xdc00 + (c & 1023);
+    }
+    data[t->len++] = (uint16_t)c;
+    return true;
+}
+
+static uint32_t entity(const Byte **at, const Byte *end) {
+    const Byte *p = *at;
+    if (p == end) return '&';
+    if (*p == '#') {
+        ++p;
+        unsigned base = 10;
+        if (p < end && lower(*p) == 'x') { ++p; base = 16; }
+        const Byte *first = p;
+        uint32_t c = 0;
+        while (p < end) {
+            unsigned digit;
+            if (*p >= '0' && *p <= '9') digit = *p-'0';
+            else if (base == 16 && lower(*p) >= 'a' && lower(*p) <= 'f')
+                digit = lower(*p)-'a'+10;
+            else break;
+            if (c <= 0x10ffff) c = c*base + digit;
+            ++p;
+        }
+        if (first == p) return '&';
+        *at = p < end && *p == ';' ? p+1 : p;
+        return c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff) ? 0 : c;
+    }
+    while (p < end && p-*at < 10 && alpha(*p)) ++p;
+    if (p < end && *p == ';') {
+        static const struct { const char *key; uint16_t code; } names[] = {
+            {"amp",'&'}, {"lt",'<'}, {"gt",'>'}, {"quot",'"'}, {"apos",39},
+            {"nbsp",32}, {"ensp",32}, {"emsp",32}, {"copy",169}, {"reg",174},
+            {"hellip",0x2026}, {"mdash",0x2014}, {"ndash",0x2013}
+        };
+        for (size_t i=0; i<sizeof(names)/sizeof(*names); ++i) {
+            if (equal((Slice){*at,p}, names[i].key)) {
+                *at = p+1;
+                return names[i].code;
+            }
+        }
+    }
+    return '&'; /* preserve unrecognized names literally */
+}
+
+static bool content(Book *b, Text *t, Slice s, bool cell) {
+    while (s.start < s.end) {
+        uint32_t c = utf8(&s.start, s.end);
+        if (c == '&') c = entity(&s.start, s.end);
+        if (!c) return fail(b, "无效字符或数字实体");
+        if (!t) {
+            if (!space(c)) return fail(b, "表格内有文字位于单元格之外");
+        } else if (!append(b, t, c, cell)) return false;
+    }
+    return true;
+}
+
+static bool image(Parser *p, Slice alt) {
+    Book *b = &p->book;
+    Text *v = &p->sheet->value;
+    if (!append(b,v,'[',true) || !append(b,v,0x56fe,true) ||
+        !append(b,v,0x7247,true)) return false;
+    if (alt.start) {
+        Text a = {0};
+        bool ok = content(b, &a, alt, true);
+        if (ok && a.len) {
+            ok = append(b,v,':',true) && append(b,v,' ',true);
+            for (size_t i=0; ok && i<a.len; ++i) ok = append(b,v,a.data[i],true);
+        }
+        free(a.data);
+        if (!ok) return false;
+    }
+    b->result->images++;
+    return append(b,v,']',true);
+}
+
+/* Width in approximate half-width characters. Count each surrogate pair once. */
+static uint16_t width(const Text *t) {
+    unsigned w = 0;
+    for (size_t i=0; i<t->len && w<64; ++i) {
+        unsigned c = t->data[i];
+        if (c >= 0xdc00 && c <= 0xdfff) continue;
+        w += (c >= 0x1100 && (c <= 0x115f || (c >= 0x2e80 && c <= 0xa4cf) ||
+              (c >= 0xac00 && c <= 0xdfff) || (c >= 0xf900 && c <= 0xfaff) ||
+              (c >= 0xfe10 && c <= 0xfe6f) || (c >= 0xff01 && c <= 0xff60))) ? 2 : 1;
+    }
+    return (uint16_t)(w > 62 ? 64 : w+2);
+}
+
+static bool intern(Book *b, Text *t, uint32_t *id) {
+    if (!t->len) { *id = 0; return true; }
+    if (b->total == UINT32_MAX) return fail(b,"工作簿单元格过多");
+    ++b->total;
+    if (b->unique >= b->buckets) {
+        size_t n = b->buckets ? b->buckets*2 : 256;
+        uint32_t *heads = calloc(n,sizeof(*heads));
+        if (!heads) return fail(b,MEMORY_ERROR);
+        for (uint32_t i=0; i<b->unique; ++i) {
+            Shared *s = &b->strings[i];
+            size_t slot = s->hash % n;
+            s->next = heads[slot];
+            heads[slot] = i+1;
+        }
+        free(b->heads);
+        b->heads = heads;
+        b->buckets = n;
+    }
+    uint32_t h = 2166136261u;
+    for (size_t i=0; i<t->len; ++i) h = (h ^ t->data[i]) * 16777619u;
+    size_t slot = h % b->buckets, bytes = t->len*sizeof(uint16_t);
+    for (uint32_t k=b->heads[slot]; k; k=b->strings[k-1].next) {
+        Shared *s = &b->strings[k-1];
+        if (s->hash == h && s->len == t->len && !memcmp(t->data,s->data,bytes)) {
+            *id = k;
+            return true;
+        }
+    }
+    Shared *items = reserve(b->strings,&b->scap,b->unique+1,sizeof(*items));
+    if (!items) return fail(b,MEMORY_ERROR);
+    b->strings = items;
+    uint16_t *copy = malloc(bytes);
+    if (!copy) return fail(b,MEMORY_ERROR);
+    memcpy(copy,t->data,bytes);
+    items[b->unique] = (Shared){copy,h,b->heads[slot],(uint16_t)t->len,width(t)};
+    *id = b->heads[slot] = ++b->unique;
+    return true;
+}
+
+static bool start_table(Parser *p) {
+    Book *b = &p->book;
+    if (b->result->sheets >= 65535) return fail(b,"工作表过多");
+    if (p->sheet && !p->sheet->in_cell)
+        return fail(b,"嵌套表格必须放在单元格内");
+    Sheet **sheets = reserve(b->sheets,&b->capacity,b->result->sheets+1,sizeof(*sheets));
+    if (!sheets) return fail(b,MEMORY_ERROR);
+    b->sheets = sheets;
+    Sheet *s = calloc(1,sizeof(*s));
+    if (!s) return fail(b,MEMORY_ERROR);
+    s->parent = p->sheet;
+    b->sheets[b->result->sheets++] = p->sheet = s;
+    return true;
+}
+
+static bool span(Slice a, uint32_t *out, uint32_t limit) {
+    if (!a.start) { *out = 1; return true; }
+    while (a.start < a.end && ascii_space(*a.start)) ++a.start;
+    while (a.start < a.end && ascii_space(a.end[-1])) --a.end;
+    if (a.start == a.end) return false;
+    uint32_t n = 0;
+    while (a.start < a.end) {
+        unsigned c = *a.start++;
+        if (c < '0' || c > '9') return false;
+        n = n*10+c-'0';
+        if (n > limit) return false;
+    }
+    *out = n;
+    return true;
+}
+
+static bool end_cell(Parser *p) {
+    Sheet *s = p->sheet;
+    if (!s->in_cell) return true;
+    Book *b = &p->book;
+    Cell *cells = reserve(s->cells,&s->capacity,s->count+1,sizeof(*cells));
+    if (!cells) return fail(b,MEMORY_ERROR);
+    s->cells = cells;
+    uint32_t id;
+    if (!intern(b,&s->value,&id)) return false;
+    cells[s->count++] = (Cell){(uint16_t)(s->tr_count-1),(uint16_t)s->col,id};
+    if (id) {
+        uint16_t w = (uint16_t)((b->strings[id-1].width+s->colspan-1)/s->colspan);
+        for (uint32_t j=s->col; j<s->col+s->colspan; ++j)
+            if (w > s->widths[j]) s->widths[j] = w;
+    }
+    s->col += s->colspan;
+    if (s->cols < s->col) s->cols = s->col;
+    s->value.len = 0;
+    s->value.space = s->in_cell = false;
+    return true;
+}
+
+static bool start_cell(Parser *p, const Tag *tag) {
+    Sheet *s = p->sheet;
+    Book *b = &p->book;
+    if (!s->in_row) return fail(b,"单元格缺少 tr 行标签");
+    if (!end_cell(p)) return false;
+    uint32_t row = s->tr_count-1, height, width;
+    while (s->col < EXCEL_COLS && s->occupied_until[s->col] > row) ++s->col;
+    if (!span(tag->rowspan,&height,EXCEL_ROWS) || !span(tag->colspan,&width,EXCEL_COLS)
+        || !width || row+height > EXCEL_ROWS || s->col+width > EXCEL_COLS)
+        return fail(b,"跨度无效或超出 .xls 上限（65536 行、256 列）");
+    uint32_t until = height ? row+height : EXCEL_ROWS;
+    for (uint32_t j=s->col; j<s->col+width; ++j) {
+        if (s->occupied_until[j] > row) return fail(b,"合并单元格重叠");
+        s->occupied_until[j] = until;
+    }
+    if (height != 1 || width > 1) {
+        Merge *m = reserve(s->merges,&s->mcapacity,s->nmerge+1,sizeof(*m));
+        if (!m) return fail(b,MEMORY_ERROR);
+        s->merges = m;
+        m[s->nmerge++] = (Merge){(uint16_t)row,(uint16_t)(until-1),
+                                 (uint16_t)s->col,(uint16_t)(s->col+width-1)};
+        if (!height) s->to_end[s->col] = (uint32_t)s->nmerge;
+    }
+    if (row+height > s->rows) s->rows = row+height;
+    if (!row && is(tag,"th")) s->bold = true;
+    s->colspan = width;
+    s->in_cell = true;
+    return true;
+}
+
+/* HTML rowspan=0 extends to the end of the current row group. */
+static void end_group(Sheet *s) {
+    for (unsigned i=0; i<EXCEL_COLS; ++i) {
+        if (!s->to_end[i]) continue;
+        Merge *m = &s->merges[s->to_end[i]-1];
+        m->bottom = (uint16_t)(s->tr_count-1);
+        for (unsigned j=m->left; j<=m->right; ++j) s->occupied_until[j] = s->tr_count;
+        s->to_end[i] = 0;
+    }
+}
+
+static bool table_tag(Parser *p, const Tag *tag) {
+    Sheet *s = p->sheet;
+    Book *b = &p->book;
+    if (is(tag,"table") || is(tag,"thead") || is(tag,"tbody") || is(tag,"tfoot")) {
+        if (s->in_caption) return fail(b,"表格标题未正确结束");
+        if (!end_cell(p)) return false;
+        s->in_row = false;
+        end_group(s);
+        if (is(tag,"table")) {
+            size_t n = 0;
+            for (size_t i=0; i<s->nmerge; ++i) {
+                Merge m = s->merges[i];
+                if (m.top != m.bottom || m.left != m.right) s->merges[n++] = m;
+            }
+            s->nmerge = n;
+            b->result->rows += s->rows;
+            p->sheet = s->parent;
+        }
+    } else if (is(tag,"caption")) {
+        if (s->in_row || s->in_caption == !tag->closing)
+            return fail(b,"caption 标签位置不正确");
+        s->in_caption = !tag->closing;
+        s->caption.space = s->caption.len != 0;
+    } else if (is(tag,"tr")) {
+        if (s->in_caption || (tag->closing && !s->in_row))
+            return fail(b,"tr 标签位置不正确");
+        if (!end_cell(p)) return false;
+        s->in_row = !tag->closing;
+        if (s->in_row) {
+            if (++s->tr_count > EXCEL_ROWS) return fail(b,"超过 .xls 上限 65536 行");
+            if (s->tr_count > s->rows) s->rows = s->tr_count;
+            s->col = 0;
+        }
+    } else if (is(tag,"td") || is(tag,"th")) {
+        if (!tag->closing) return start_cell(p,tag);
+        if (!s->in_cell) return fail(b,"单元格结束标签不匹配");
+        return end_cell(p);
+    } else if (is(tag,"img") && !tag->closing) {
+        if (!s->in_cell) return fail(b,"表格中的图片缺少单元格");
+        return image(p,tag->alt);
+    }
+    return true;
+}
+
+static bool attribute(Tag *tag, Slice key, Slice value) {
+    Slice *slot = NULL;
+    if (equal(key,"alt")) slot = &tag->alt;
+    else if (equal(key,"colspan")) slot = &tag->colspan;
+    else if (equal(key,"rowspan")) slot = &tag->rowspan;
+    if (slot) {
+        if (slot->start) return false;
+        *slot = value;
+    }
+    return true;
+}
+
+static bool read_tag(const Byte **position, const Byte *end, Tag *tag) {
+    const Byte *p = *position+1;
+    if (*p == '/') { tag->closing = true; ++p; }
+    tag->name.start = p;
+    while (p < end && (alpha(*p) || (*p >= '0' && *p <= '9') ||
+                        *p == '-' || *p == '_' || *p == ':')) ++p;
+    tag->name.end = p;
+    for (;;) {
+        while (p < end && ascii_space(*p)) ++p;
+        if (p == end) return false;
+        if (*p == '>') { *position = p+1; return true; }
+        if (*p == '/' && p+1 < end && p[1] == '>') {
+            tag->self_closing = true;
+            *position = p+2;
+            return true;
+        }
+        const Byte *first = p;
+        while (p < end && !ascii_space(*p) && *p != '=' && *p != '>' && *p != '/') {
+            if (*p == '<' || *p == '"' || *p == 39) return false;
+            ++p;
+        }
+        if (first == p) return false;
+        Slice key = { first,p }, value = { p,p };
+        while (p < end && ascii_space(*p)) ++p;
+        if (p < end && *p == '=') {
+            ++p;
+            while (p < end && ascii_space(*p)) ++p;
+            if (p == end || *p == '>') return false;
+            if (*p == '"' || *p == 39) {
+                unsigned quote = *p++;
+                value.start = p;
+                while (p < end && *p != quote) {
+                    if (*p == '<') return false; /* avoid swallowing a following cell */
+                    ++p;
+                }
+                if (p == end) return false;
+                value.end = p++;
+                if (p < end && !ascii_space(*p) && *p != '>' && *p != '/') return false;
+            } else {
+                value.start = p;
+                while (p < end && !ascii_space(*p) && *p != '>') {
+                    if (*p == '<' || *p == '"' || *p == 39) return false;
+                    if (*p == '/' && p+1 < end && p[1] == '>') break;
+                    ++p;
+                }
+                value.end = p;
+            }
+        }
+        if (!attribute(tag,key,value)) return false;
+    }
+}
+
+static bool raw_element(const Byte **position, const Byte *end, Slice name, Slice *body) {
+    const Byte *p = *position;
+    size_t n = (size_t)(name.end-name.start);
+    while ((size_t)(end-p) >= n+3) {
+        if (p[0] == '<' && p[1] == '/') {
+            size_t i=0;
+            while (i<n && lower(p[i+2]) == lower(name.start[i])) ++i;
+            const Byte *q = p+2+n;
+            while (q < end && ascii_space(*q)) ++q;
+            if (i == n && q < end && *q == '>') {
+                *body = (Slice){*position,p};
+                *position = q+1;
+                return true;
+            }
+        }
+        ++p;
+    }
+    return false;
+}
+
+static Text *target(Parser *p) {
+    if (!p->sheet) return p->outside;
+    if (p->sheet->in_caption) return &p->sheet->caption;
+    return p->sheet->in_cell ? &p->sheet->value : NULL;
+}
+static bool parse(Parser *p, const Byte *cur, const Byte *end) {
+    Book *b = &p->book;
+    if (end-cur >= 3 && cur[0]==0xef && cur[1]==0xbb && cur[2]==0xbf) cur += 3;
+    for (const Byte *q=cur; q<end; )
+        if (!utf8(&q,end)) return fail(b,"输入含无效 UTF-8 或空字节，请另存为 UTF-8");
+    while (cur < end) {
+        if (end-cur >= 4 && !memcmp(cur,"<!--",4)) {
+            cur += 4;
+            while (end-cur >= 3 && memcmp(cur,"-->",3)) ++cur;
+            if (end-cur < 3) return fail(b,"HTML 注释未闭合");
+            cur += 3;
+            continue;
+        }
+        if (end-cur >= 2 && cur[0] == '<' && (cur[1] == '!' || cur[1] == '?')) {
+            while (cur < end && *cur != '>') ++cur;
+            if (cur == end) return fail(b,"文档声明未闭合");
+            ++cur;
+            continue;
+        }
+        bool cell = p->sheet && p->sheet->in_cell;
+        if (*cur != '<' || end-cur < 2 || !(alpha(cur[1]) ||
+              (end-cur >= 3 && cur[1] == '/' && alpha(cur[2])))) {
+            const Byte *start = cur++;
+            while (cur < end && *cur != '<') ++cur;
+            Text *t = target(p);
+            if ((t || p->sheet) && !content(b,t,(Slice){start,cur},cell)) return false;
+            continue;
+        }
+        Tag tag = {0};
+        if (!read_tag(&cur,end,&tag)) return fail(b,"HTML 标签或属性引号有误");
+        if (!tag.closing && (is(&tag,"script") || is(&tag,"style") ||
+                            is(&tag,"textarea") || is(&tag,"title"))) {
+            Slice body;
+            if (!raw_element(&cur,end,tag.name,&body)) return fail(b,"HTML 文本标签未闭合");
+            if (is(&tag,"title") && !p->sheet && !p->title.len &&
+                !content(b,&p->title,body,false)) return false;
+            if (is(&tag,"textarea") && target(p) && !content(b,target(p),body,cell)) return false;
+            continue;
+        }
+        if (tag.self_closing && (is(&tag,"table") || is(&tag,"tr") ||
+                                is(&tag,"td") || is(&tag,"th") || is(&tag,"caption")))
+            return fail(b,"表格标签不能自闭合");
+        if (is(&tag,"br") && !tag.closing && target(p)) {
+            if (!append(b,target(p),' ',cell)) return false;
+        } else if (is(&tag,"table") && !tag.closing) {
+            if (!start_table(p)) return false;
+        } else if (p->sheet) {
+            if (!table_tag(p,&tag)) return false;
+        } else if (is(&tag,"h1")) {
+            p->outside = tag.closing || p->heading.len ? NULL : &p->heading;
+        } else if (is(&tag,"table") || is(&tag,"td") || is(&tag,"th") || is(&tag,"tr")) {
+            return fail(b,"表格标签不匹配");
+        }
+    }
+    if (p->sheet) return fail(b,"表格未闭合，缺少 </table>");
+    if (!b->result->sheets) return fail(b,"未找到 HTML 表格（table）");
+    return true;
+}
+
+static unsigned decimal(uint16_t *out, unsigned n) {
+    unsigned digits = n >= 10 ? decimal(out,n/10) : 0;
+    out[digits] = (uint16_t)('0'+n%10);
+    return digits+1;
+}
+static unsigned prefix(const uint16_t *s, unsigned n) {
+    if (n && s[n-1] >= 0xd800 && s[n-1] <= 0xdbff) --n;
+    while (n && (s[n-1] == ' ' || s[n-1] == 39)) --n;
+    return n;
+}
+static unsigned clean(uint16_t *out, const Text *t) {
+    unsigned n = 0;
+    for (size_t i=0; i<t->len && n<NAME_LIMIT; ++i) {
+        unsigned c = t->data[i];
+        if (c=='[' || c==']' || c==':' || c=='*' || c=='?' || c=='/' || c==92) continue;
+        if (!n && (c==39 || c==' ')) continue;
+        out[n++] = (uint16_t)c;
+    }
+    return prefix(out,n);
+}
+static unsigned fold(unsigned c) {
+    if ((c >= 0xc0 && c <= 0xde && c != 0xd7) ||
+        (c >= 0x391 && c <= 0x3ab && c != 0x3a2) ||
+        (c >= 0x410 && c <= 0x42f) || (c >= 0xff21 && c <= 0xff3a)) return c+32;
+    return lower(c);
+}
+static bool same_name(const Sheet *a, const Sheet *b) {
+    if (a->name_len != b->name_len) return false;
+    for (unsigned i=0; i<a->name_len; ++i)
+        if (fold(a->name[i]) != fold(b->name[i])) return false;
+    return true;
+}
+/* A name can already have a numbered suffix. Check every candidate against
+   all assigned names, but resume a duplicate base at its next unused number. */
+typedef struct {
+    const Sheet *owner;
+    unsigned next;
+} NameSlot;
+
+static NameSlot *find_name(NameSlot *slots, size_t mask, const Sheet *s) {
+    uint32_t hash = 2166136261u;
+    for (unsigned i=0; i<s->name_len; ++i)
+        hash = (hash ^ fold(s->name[i]))*16777619u;
+    size_t k = hash & mask;
+    while (slots[k].owner && !same_name(slots[k].owner,s)) k = (k+1) & mask;
+    return &slots[k];
+}
+
+static bool sheet_names(Parser *p) {
+    Book *b = &p->book;
+    size_t capacity = 2;
+    while (capacity < 2*b->result->sheets) capacity *= 2;
+    NameSlot *slots = calloc(capacity,sizeof(*slots));
+    if (!slots) return fail(b,MEMORY_ERROR);
+    for (unsigned i=0; i<b->result->sheets; ++i) {
+        Sheet *s = b->sheets[i];
+        uint16_t base[NAME_LIMIT];
+        unsigned len = clean(base,&s->caption);
+        if (!len && b->result->sheets == 1) len = clean(base,&p->title);
+        if (!len && b->result->sheets == 1) len = clean(base,&p->heading);
+        if (!len) {
+            const uint16_t word[] = { 'T','a','b','l','e' };
+            memcpy(base,word,sizeof(word));
+            len = 5+decimal(base+5,i+1);
+        }
+        NameSlot *original = NULL;
+        unsigned attempt = 1;
+        for (;;) {
+            uint16_t suffix[10];
+            unsigned n = 0;
+            if (attempt > 1) {
+                suffix[n++] = ' ';
+                suffix[n++] = '(';
+                n += decimal(suffix+n,attempt);
+                suffix[n++] = ')';
+            }
+            unsigned used = prefix(base,len+n > NAME_LIMIT ? NAME_LIMIT-n : len);
+            memcpy(s->name,base,used*2);
+            if (n) memcpy(s->name+used,suffix,n*2);
+            s->name_len = (uint16_t)(used+n);
+            NameSlot *slot = find_name(slots,capacity-1,s);
+            if (!slot->owner) {
+                *slot = (NameSlot){s,2};
+                break;
+            }
+            if (!original) original = slot;
+            attempt = original->next++;
+        }
+    }
+    free(slots);
+    return true;
+}
+static void release(Parser *p) {
+    Book *b = &p->book;
+    for (uint32_t i=0; i<b->result->sheets; ++i) {
+        Sheet *s = b->sheets[i];
+        free(s->cells);
+        free(s->merges);
+        free(s->value.data);
+        free(s->caption.data);
+        free(s);
+    }
+    for (uint32_t i=0; i<b->unique; ++i) free(b->strings[i].data);
+    free(b->sheets);
+    free(b->strings);
+    free(b->heads);
+    free(p->title.data);
+    free(p->heading.data);
+}
+bool htx_convert(const void *html, size_t size, HtxWrite write_bytes,
+                 void *context, HtxResult *result) {
+    if (!result) return false;
+    *result = (HtxResult){0};
+    Parser parser = {0};
+    Book *b = &parser.book;
+    b->result = result;
+    if (!html || !size) return fail(b,"未找到 HTML 表格（空文件）");
+    if (!write_bytes || size > PTRDIFF_MAX) return fail(b,"输入参数无效");
+    bool ok = parse(&parser,html,(const Byte *)html+size);
+    if (ok) ok = sheet_names(&parser) && write_xls(b,write_bytes,context);
+    release(&parser);
+    return ok;
+}
