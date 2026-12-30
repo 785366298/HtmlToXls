@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"html"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -11,6 +12,18 @@ const spaces = " \t\n\r\f"
 
 func space(b byte) bool  { return strings.IndexByte(spaces, b) >= 0 }
 func letter(b byte) bool { return b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' }
+func nameStart(s string) bool {
+	r, _ := utf8.DecodeRuneInString(s)
+	return unicode.IsLetter(r)
+}
+
+// Folding non-ASCII letters can turn an ordinary tag into a reserved one.
+func asciiLower(r rune) rune {
+	if 'A' <= r && r <= 'Z' {
+		return r + ('a' - 'A')
+	}
+	return r
+}
 func nameByte(b byte) bool {
 	return letter(b) || b >= '0' && b <= '9' || b >= 128 || strings.IndexByte("._:-", b) >= 0
 }
@@ -21,7 +34,19 @@ func skip(s string, i int) int {
 	}
 	return i
 }
-func prefix(s, p string) bool { return len(s) >= len(p) && strings.EqualFold(s[:len(p)], p) }
+
+// p is a lowercase ASCII keyword, possibly with markup delimiters.
+func prefix(s, p string) bool {
+	if len(s) < len(p) {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		if asciiLower(rune(s[i])) != rune(p[i]) {
+			return false
+		}
+	}
+	return true
+}
 
 type tag struct {
 	name      string
@@ -35,14 +60,14 @@ func readTag(s string) (t tag, n int, err error) {
 		i++
 		t.end = true
 	}
-	if i == len(s) || !letter(s[i]) {
+	if !nameStart(s[i:]) {
 		return t, 0, fmt.Errorf("缺少合法标签名")
 	}
 	start := i
 	for i < len(s) && nameByte(s[i]) {
 		i++
 	}
-	t.name = strings.ToLower(s[start:i])
+	t.name = strings.Map(asciiLower, s[start:i])
 	for i < len(s) {
 		j := skip(s, i)
 		if j == len(s) {
@@ -68,7 +93,7 @@ func readTag(s string) (t tag, n int, err error) {
 		if j == i {
 			return t, 0, fmt.Errorf("属性名不合法")
 		}
-		key := strings.ToLower(s[j:i])
+		key := strings.Map(asciiLower, s[j:i])
 		v := ""
 		if k := skip(s, i); k < len(s) && s[k] == '=' {
 			i = skip(s, k+1)
@@ -109,7 +134,7 @@ func readTag(s string) (t tag, n int, err error) {
 		if _, ok := t.attrs[key]; ok {
 			return t, 0, fmt.Errorf("重复属性")
 		}
-		t.attrs[key] = decode(v)
+		t.attrs[key] = decodeEntities(v, true)
 	}
 	return t, 0, fmt.Errorf("标签未闭合")
 }
@@ -139,11 +164,15 @@ func doctype(s string) (int, error) {
 	i := skip(s, 9)
 	if i > 9 && prefix(s[i:], "html") {
 		i += 4
-		if k := skip(s, i); k < len(s) && s[k] == '>' {
+		k := skip(s, i)
+		if k < len(s) && s[k] == '>' {
 			return k + 1, nil
 		}
+		if k == i {
+			return 0, fmt.Errorf("文档类型 html 后缺少空白或 >")
+		}
 		// Accept quoted public and system identifiers.
-		i = skip(s, i)
+		i = k
 		public := prefix(s[i:], "public")
 		if public || prefix(s[i:], "system") {
 			i += 6
@@ -152,11 +181,14 @@ func doctype(s string) (int, error) {
 				if k == i || k >= len(s) || (s[k] != '"' && s[k] != '\'') {
 					break
 				}
-				n := strings.IndexByte(s[k+1:], s[k])
-				if n < 0 {
-					break
+				i = k + 1
+				for i < len(s) && s[i] != s[k] && s[i] != '>' {
+					i++
 				}
-				i = k + 2 + n
+				if i == len(s) || s[i] == '>' {
+					return 0, fmt.Errorf("文档类型标识符引号未闭合")
+				}
+				i++
 				if k = skip(s, i); k < len(s) && s[k] == '>' {
 					return k + 1, nil
 				}
@@ -234,9 +266,46 @@ func checkInput(s string) error {
 	return nil
 }
 
-// html.UnescapeString accepts legacy prefixes, e.g. it consumes "&not"
-// from "&notAName;". Keep the complete unknown reference in that case.
-func decode(s string) string {
+// s starts with "&#". Consume all digits even after reaching the limit,
+// leaving any non-digit suffix for the caller.
+func numericReference(s string) (rune, int) {
+	i, base := 2, 10
+	if i < len(s) && (s[i] == 'x' || s[i] == 'X') {
+		i++
+		base = 16
+	}
+	start, value := i, 0
+	for i < len(s) {
+		digit := strings.IndexByte("0123456789abcdef", byte(asciiLower(rune(s[i]))))
+		if digit < 0 || digit >= base {
+			break
+		}
+		if value > (utf8.MaxRune-digit)/base {
+			value = utf8.MaxRune + 1
+		} else {
+			value = value*base + digit
+		}
+		i++
+	}
+	if i == start {
+		return '&', 1
+	}
+	if i < len(s) && s[i] == ';' {
+		i++
+	}
+	r := rune(value)
+	if r == 0 || !utf8.ValidRune(r) {
+		r = utf8.RuneError
+	} else if 0x80 <= r && r <= 0x9f {
+		// Use the standard library's HTML compatibility map only for bounded values.
+		r, _ = utf8.DecodeRuneInString(html.UnescapeString(s[:i]))
+	}
+	return r, i
+}
+
+func decode(s string) string { return decodeEntities(s, false) }
+
+func decodeEntities(s string, attribute bool) string {
 	if !strings.Contains(s, "&") {
 		return s
 	}
@@ -249,21 +318,29 @@ func decode(s string) string {
 		}
 		out.WriteString(s[:i])
 		s = s[i:]
-		n := 1
-		numeric := n < len(s) && s[n] == '#'
-		if numeric {
-			n++
+		if strings.HasPrefix(s, "&#") {
+			r, n := numericReference(s)
+			out.WriteRune(r)
+			s = s[n:]
+			continue
 		}
+		n := 1
 		for n < len(s) && (letter(s[n]) || s[n] >= '0' && s[n] <= '9') {
 			n++
 		}
-		if n < len(s) && s[n] == ';' {
+		terminated := n < len(s) && s[n] == ';'
+		if terminated {
 			n++
 		}
 		raw := s[:n]
 		s = s[n:]
 		value := html.UnescapeString(raw)
-		if !numeric && value != ";" && strings.HasSuffix(value, ";") {
+		// Keep unknown terminated names intact even if they start with
+		// a legacy name. All legacy names without ';' expand to one rune,
+		// so any trailing alphanumeric suffix indicates a partial match.
+		if terminated && value != ";" && strings.HasSuffix(value, ";") {
+			value = raw
+		} else if attribute && !terminated && (strings.HasPrefix(s, "=") || utf8.RuneCountInString(value) != 1) {
 			value = raw
 		}
 		out.WriteString(value)

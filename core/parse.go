@@ -133,6 +133,9 @@ func (p *parser) handle(a tag, s string) (int, error) {
 	case "foreignobject":
 		f.svg = false
 	case "script", "style", "textarea", "title":
+		if n == "title" && t != nil && (f.out == nil || f.out.cell == nil) {
+			return 0, fmt.Errorf("表内的 title 必须位于单元格中")
+		}
 		if n == "title" && (f.svg || f.out != nil) {
 			break
 		}
@@ -245,7 +248,7 @@ func (p *parser) consume(s string) (int, error) {
 		return doctype(s)
 	case strings.HasPrefix(s, "<!") || strings.HasPrefix(s, "<?"):
 		return 0, fmt.Errorf("不支持的 HTML 声明")
-	case len(s) > 1 && s[1] != '/' && !letter(s[1]):
+	case len(s) > 1 && s[1] != '/' && !nameStart(s[1:]):
 		return 1, p.emit("<", true)
 	}
 	a, n, e := readTag(s)

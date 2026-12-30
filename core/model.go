@@ -75,7 +75,8 @@ func shorten(s string, n int) string {
 }
 func cleanName(s string) string {
 	return strings.TrimFunc(strings.Map(func(r rune) rune {
-		if strings.ContainsRune("[]:*?/\\", r) || unicode.IsControl(r) {
+		// These five C1 codes survive HTML's Windows-1252 mapping unchanged.
+		if strings.ContainsRune("[]:*?/\\", r) || unicode.IsControl(r) && !strings.ContainsRune("\u0081\u008d\u008f\u0090\u009d", r) {
 			return -1
 		}
 		return r

@@ -6,7 +6,7 @@ from struct import pack, pack_into
 from PIL import Image, ImageDraw
 
 ROOT = Path("cmd/desktop")
-VERSION = "2.0.0.0"
+VERSION = "2.0.1.0"
 
 
 def pad(data):
@@ -29,9 +29,11 @@ def block(key, value=b"", children=()):
 
 
 def version():
-    info = pack("<13I", 0xFEEF04BD, 0x10000, 2 << 16, 0, 2 << 16, 0,
+    major, minor, patch, revision = map(int, VERSION.split("."))
+    ms, ls = (major << 16) | minor, (patch << 16) | revision
+    info = pack("<13I", 0xFEEF04BD, 0x10000, ms, ls, ms, ls,
                 63, 0, 0x40004, 1, 0, 0, 0)
-    fields = dict(FileDescription="HtmlToXls v2.0.0", FileVersion=VERSION,
+    fields = dict(FileDescription="HtmlToXls v"+VERSION.rsplit(".", 1)[0], FileVersion=VERSION,
                   InternalName="HtmlToXls", OriginalFilename="HtmlToXls.exe",
                   ProductName="HtmlToXls", ProductVersion=VERSION)
     table = block("080404B0", children=[block(k, v) for k, v in fields.items()])

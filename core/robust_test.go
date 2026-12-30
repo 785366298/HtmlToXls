@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -33,6 +34,16 @@ func malformed() []string {
 		tableOf("<!-->"), tableOf("<!--->"), tableOf("<!--unclosed"), tableOf("<!--x--!>"), tableOf("<!--x<!--a-->-->"),
 		tableOf("<![CDATA[x"), tableOf("<!FAKE>"), tableOf("<p x='bad>"), tableOf("<b></i>"), tableOf("</b>"),
 		tableOf(strings.Repeat("😀", 16384)), "<table>" + strings.Repeat("<tr>", 65537) + "</table>",
+		`<!DOCTYPE html PUBLIC "x><table><tr><td>LOST</table>">` + tableOf("Y"),
+		`<!DOCTYPE html SYSTEM 'x><table><tr><td>LOST</table>'>` + tableOf("Y"),
+		`<!DOCTYPE html PUBLIC 'x' "y>z">` + tableOf("Y"),
+		`<!DOCTYPE htmlSYSTEM "FAKE">` + tableOf("Y"), `<!DOCTYPE htmlPUBLIC 'FAKE'>` + tableOf("Y"),
+		`<table><tr><td colspan="&#4294967346;">A<td>B</table>`,
+		`<table><tr><td rowspan="&#x100000032;">A<td>B</table>`,
+		"<table><title>BAD</title><tr><td>A</table>",
+		"<table><caption><title>BAD</title></caption><tr><td>A</table>",
+		"<title>DOC</title><table><tr><title>FAKE</title><td>A</table>",
+		tableOf("A<table><tbody><title>BAD</title><tr><td>X</table>B"),
 	}
 }
 func TestRejectAndProtect(t *testing.T) {
@@ -45,9 +56,16 @@ func TestRejectAndProtect(t *testing.T) {
 		}
 	}
 	write(dst, "OLD")
+	missing := filepath.Join(dir, "missing.xls")
 	bad := malformed()
 	for i, s := range bad {
 		write(src, s)
+		if _, e := Convert(src, missing, false, nil); e == nil {
+			t.Fatalf("accepted #%d without an existing target", i)
+		}
+		if _, e := os.Stat(missing); !errors.Is(e, os.ErrNotExist) {
+			t.Fatalf("unexpected output for #%d: %v", i, e)
+		}
 		if _, e := Convert(src, dst, true, nil); e == nil {
 			t.Fatalf("accepted #%d", i)
 		}
@@ -56,7 +74,7 @@ func TestRejectAndProtect(t *testing.T) {
 			t.Fatal("old output lost")
 		}
 	}
-	t.Logf("%d malformed inputs rejected, existing target intact", len(bad))
+	t.Logf("%d malformed inputs rejected twice, no new file, existing target intact", len(bad))
 	write(src, tableOf("OK"))
 	if _, e := Convert(src, dst, false, nil); e == nil {
 		t.Fatal("overwrite")
@@ -181,6 +199,84 @@ func chunk(kind string, b []byte) []byte {
 	d = append(d, b...)
 	return be.AppendUint32(d, crc32.ChecksumIEEE(d[4:]))
 }
+
+func TestPNGExifAndSuggestedPalette(t *testing.T) {
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewGray(image.Rect(0, 0, 2, 2))); err != nil {
+		t.Fatal(err)
+	}
+	p := buf.Bytes()
+	check := func(name, kind string, data []byte, good bool) {
+		t.Helper()
+		raw := bytes.Join([][]byte{p[:33], chunk(kind, data), p[33:]}, nil)
+		b := parsed(t, tableOf("A"+tagged("png", raw)+"B"))
+		cell := b.Sheets[0].Rows[0][0]
+		if good {
+			if b.Report != (Report{Sheets: 1, Rows: 1, Embedded: 1, Media: 1}) || cell.Text != "AB" ||
+				len(cell.images) != 1 || !bytes.Equal(cell.images[0].data, raw) {
+				t.Errorf("%s: expected original PNG, got %+v, %q", name, b.Report, cell.Text)
+			}
+		} else if b.Report != (Report{Sheets: 1, Rows: 1, Broken: 1}) || cell.Text != "A[图片: FAKE…]B" || len(cell.images) != 0 {
+			t.Errorf("%s: expected placeholder, got %+v, %q", name, b.Report, cell.Text)
+		}
+	}
+	for _, order := range []binary.ByteOrder{le, be} {
+		// One TIFF directory entry. Up to four bytes live in the entry itself.
+		entry := func(tag, typ uint16, count uint32, value []byte, offset int) []byte {
+			d := make([]byte, 26)
+			copy(d, "II")
+			if order == be {
+				copy(d, "MM")
+			}
+			order.PutUint16(d[2:], 42)
+			order.PutUint32(d[4:], 8)
+			order.PutUint16(d[8:], 1)
+			order.PutUint16(d[10:], tag)
+			order.PutUint16(d[12:], typ)
+			order.PutUint32(d[14:], count)
+			if offset == 0 {
+				copy(d[18:22], value)
+				return d
+			}
+			order.PutUint32(d[18:], uint32(offset))
+			return append(append(d, make([]byte, offset-len(d))...), value...)
+		}
+		for _, v := range []uint16{0, 1, 8, 9} {
+			val := make([]byte, 2)
+			order.PutUint16(val, v)
+			check("orientation", "eXIf", entry(0x112, 3, 1, val, 0), v == 1 || v == 8)
+		}
+		pair := make([]byte, 4)
+		order.PutUint16(pair, 1)
+		order.PutUint16(pair[2:], 8)
+		for _, count := range []uint32{0, 2, 0xffffffff} {
+			check("orientation count", "eXIf", entry(0x112, 3, count, pair, 0), false)
+		}
+		check("orientation type", "eXIf", entry(0x112, 4, 1, pair, 0), false)
+		check("zero count", "eXIf", entry(0x10e, 2, 0, nil, 0), false)
+		check("odd offset", "eXIf", entry(0x10e, 2, 6, []byte("FAKE!\x00"), 27), false)
+		for _, v := range []string{"A\x00", "AB", "FAKE!\x00", "FAKE!!"} {
+			offset := 0
+			if len(v) > 4 {
+				offset = 26
+			}
+			check("ASCII terminator", "eXIf", entry(0x10e, 2, uint32(len(v)), []byte(v), offset), v[len(v)-1] == 0)
+		}
+	}
+	for _, depth := range []byte{8, 16} {
+		palette := append([]byte("FAKE\x00"), depth)
+		check("empty palette", "sPLT", palette, false)
+		record := make([]byte, 4*int(depth)/8+2)
+		record[0] = 255
+		record[len(record)-1] = 1
+		palette = append(palette, record...)
+		check("short palette", "sPLT", palette[:len(palette)-1], false)
+		check("zero channels", "sPLT", palette, true)
+		check("zero frequency", "sPLT", append(palette, make([]byte, len(record))...), true)
+	}
+	check("text NUL", "tEXt", []byte("FAKE\x00A\x00B"), false)
+}
+
 func TestImages(t *testing.T) {
 	var buf bytes.Buffer
 	im := image.NewPaletted(image.Rect(0, 0, 2, 2), color.Palette{color.White, color.Black})

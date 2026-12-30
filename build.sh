@@ -8,6 +8,7 @@ export GOENV=off GOFLAGS=-buildvcs=false GOTOOLCHAIN=local GOPROXY=off GOSUMDB=o
 export CGO_ENABLED=0 GOOS=linux GOARCH=amd64
 export PYTHONUTF8=1 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 unset PYTHONOPTIMIZE
+[[ -x tools/go/bin/go ]] || { echo "缺少 tools/go/bin/go" >&2; exit 1; }
 for tool in go python3 gcc libreoffice pdftotext objdump sha256sum; do
     command -v "$tool" >/dev/null || { echo "缺少 $tool" >&2; exit 1; }
 done
@@ -35,4 +36,4 @@ sha256sum build/HtmlToXls.exe | sed 's|  build/|  |' >build/HtmlToXls.sha256
 cp build/HtmlToXls.exe build/HtmlToXls.publish
 mv -f build/HtmlToXls.publish HtmlToXls.exe
 sha256sum -c build/HtmlToXls.sha256
-echo "HtmlToXls v2.0.0 全部检查通过"
+echo "HtmlToXls v2.0.1 全部检查通过"

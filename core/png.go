@@ -71,11 +71,30 @@ func exifOK(d []byte) bool {
 				return false
 			}
 			count := offset(pos + 4)
-			size := count * sizes[typ]
-			if size > 4 && (offset(pos+8) < 8 || offset(pos+8)+size > len(d)) {
+			if count == 0 || count > len(d)/sizes[typ] {
 				return false
 			}
-			if tag == 0x8769 || tag == 0x8825 || tag == 0xa005 {
+			size := count * sizes[typ]
+			// TIFF stores short values inline, longer ones at a word boundary.
+			at := pos + 8
+			if size > 4 {
+				at = offset(at)
+				if at < 8 || at%2 != 0 || at > len(d)-size {
+					return false
+				}
+			}
+			if typ == 2 && d[at+size-1] != 0 {
+				return false
+			}
+			switch tag {
+			case 0x0112: // Orientation is a single SHORT in the range 1..8.
+				if typ != 3 || count != 1 {
+					return false
+				}
+				if v := order.Uint16(d[at:]); v < 1 || v > 8 {
+					return false
+				}
+			case 0x8769, 0x8825, 0xa005:
 				if count != 1 || typ != 4 {
 					return false
 				}
@@ -231,17 +250,23 @@ func checkPNG(d []byte) bool {
 			if !exifOK(b) {
 				return false
 			}
-		case "sPLT", "iCCP", "tEXt", "zTXt", "iTXt":
+		case "sPLT":
+			// Only the palette name is text. Each binary entry holds RGBA
+			// samples followed by a two-byte frequency.
+			rest, ok := keyword(b)
+			if !ok || idat || len(rest) < 2 || rest[0] != 8 && rest[0] != 16 {
+				return false
+			}
+			if (len(rest)-1)%(4*int(rest[0])/8+2) != 0 {
+				return false
+			}
+		case "iCCP", "tEXt", "zTXt", "iTXt":
 			rest, ok := keyword(b)
 			if !ok {
 				return false
 			}
 			compressed := false
 			switch name {
-			case "sPLT":
-				if idat || len(rest) < 2 || rest[0] != 8 && rest[0] != 16 || (len(rest)-1)%(int(rest[0])/2+2) != 0 {
-					return false
-				}
 			case "zTXt", "iCCP":
 				if len(rest) < 2 || rest[0] != 0 || name == "iCCP" && seen["sRGB"] {
 					return false

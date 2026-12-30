@@ -2,6 +2,7 @@ package core
 
 import (
 	"math"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -18,6 +19,10 @@ func textPixels(s string) int {
 	for _, r := range s {
 		switch {
 		case unicode.Is(unicode.Mn, r) || r == 0x200d:
+		case r == '\u2e3a': // two-em dash
+			n += 30
+		case r == '\u2e3b': // three-em dash
+			n += 45
 		case r >= 0x2e80 || r >= 0x1100 && r <= 0x11ff || strings.ContainsRune("…—―⋯‰", r):
 			n += 15
 		case strings.ContainsRune("W@%Ｍ", r):
@@ -79,12 +84,25 @@ func grow(values []int, want int, limit func(int) int) {
 	}
 }
 func imageScale(c *Cell, width int, available int) float64 {
+	budget := width - 4*(len(c.images)+1)
+	widths := make([]int, len(c.images))
 	w, h := 0, 0
-	for _, p := range c.images {
+	for i, p := range c.images {
+		widths[i] = p.w
 		w += p.w
 		h = max(h, p.h)
 	}
-	return min(1.0, float64(width-4*(len(c.images)+1))/float64(w), float64(max(1, available))/float64(h))
+	// Reserve one pixel for each image that would otherwise shrink below
+	// that minimum, then fit the others proportionally in the remaining space.
+	slices.Sort(widths)
+	for _, v := range widths {
+		if v*budget >= w {
+			break
+		}
+		budget--
+		w -= v
+	}
+	return min(1.0, float64(budget)/float64(w), float64(max(1, available))/float64(h))
 }
 func (s *Sheet) textHeight(c *Cell, head bool) int {
 	if c.Text == "" {
@@ -185,17 +203,47 @@ type ordinate struct {
 	err       float64
 }
 
-func vertical(heights []int, px int) ordinate {
+func verticalBounds(heights []int, px int) [2]ordinate {
 	row := 0
 	for row < len(heights)-1 && px >= heights[row] {
 		px -= heights[row]
 		row++
 	}
 	h := heights[row]
-	n := min(255, (px*256+h/2)/h)
-	return ordinate{row, n, float64(n*h)/256 - float64(px)}
+	lo := px * 256 / h
+	hi := (px*256 + h - 1) / h
+	bounds := [2]ordinate{
+		{row, lo, float64(lo*h)/256 - float64(px)},
+		{row, hi, float64(hi*h)/256 - float64(px)},
+	}
+	if hi == 256 {
+		bounds[1].row++
+		bounds[1].tick = 0
+	}
+	return bounds
 }
-func (s *Sheet) position(i int, c *Cell, place bool) bool {
+
+// Compare both ends jointly. A tick is always less than two pixels on
+// image rows, so the nearest bottom is within one pixel. A rounded-up
+// boundary in a merged area is tick zero of the following row.
+func verticalSpan(heights []int, top, bottom int) (start, end ordinate, worst float64) {
+	worst = math.Inf(1)
+	ends := verticalBounds(heights, bottom)
+	for _, a := range verticalBounds(heights, top) {
+		for _, b := range ends {
+			if a.row > b.row || a.row == b.row && a.tick >= b.tick || math.Abs(b.err) > 1 {
+				continue
+			}
+			err := max(math.Abs(a.err), math.Abs(b.err), math.Abs(a.err-b.err))
+			if err < worst {
+				start, end, worst = a, b, err
+			}
+		}
+	}
+	return start, end, worst
+}
+
+func (s *Sheet) position(i int, c *Cell, place bool) float64 {
 	heights := s.heights[i : i+c.Down]
 	h := 0
 	for _, px := range heights {
@@ -204,35 +252,23 @@ func (s *Sheet) position(i int, c *Cell, place bool) bool {
 	width := s.areaWidth(c)
 	y := min(s.textHeight(c, i == 0 && s.Header)+4, h-5)
 	scale := imageScale(c, width, h-y-4)
-	x := 4
+	worst := 0.0
+	x := 4.0
 	for _, p := range c.images {
-		w := max(1, int(math.Round(scale*float64(p.w))))
 		ph := max(1, int(math.Round(scale*float64(p.h))))
-		start, end := vertical(heights, y), vertical(heights, y+ph)
+		start, end, err := verticalSpan(heights, y, y+ph)
+		worst = max(worst, err)
 		if !place {
-			if math.Abs(start.err) > .94 || math.Abs(end.err) > .94 || math.Abs(start.err-end.err) > .94 {
-				return false
-			}
 			continue
 		}
-		if start.row == end.row && start.tick == end.tick {
-			if end.tick < 255 && end.err < 0 {
-				end.tick++
-			} else if start.tick > 0 {
-				start.tick--
-			} else if start.row > 0 {
-				start.row--
-				start.tick = 255
-			} else {
-				end.tick++
-			}
-		}
-		col, dx := s.horizontal(c.Col, c.Across, x, false)
-		col2, dx2 := s.horizontal(c.Col, c.Across, x+w, true)
+		// Round cumulative edges so individual rounding errors cannot add up.
+		right := x + max(1.0, scale*float64(p.w))
+		col, dx := s.horizontal(c.Col, c.Across, int(math.Round(x)), false)
+		col2, dx2 := s.horizontal(c.Col, c.Across, int(math.Round(right)), true)
 		s.pictures = append(s.pictures, shape{p, [8]int{col, dx, i + start.row, start.tick, col2, dx2, i + end.row, end.tick}})
-		x += w + 4
+		x = right + 4
 	}
-	return true
+	return worst
 }
 func (s *Sheet) placeImages() {
 	for i, row := range s.Rows {
@@ -259,20 +295,21 @@ func (s *Sheet) placeImages() {
 			}
 		}
 		original := s.heights[i]
+		bestHeight, bestError := original, math.Inf(1)
 		for extra := 0; extra <= 8 && original+extra <= 511; extra++ {
 			s.heights[i] = original + extra
-			fits := true
+			worst := 0.0
 			for _, c := range cells {
-				if !s.position(i, c, false) {
-					fits = false
-					break
-				}
+				worst = max(worst, s.position(i, c, false))
 			}
-			if fits {
+			if worst < bestError {
+				bestHeight, bestError = s.heights[i], worst
+			}
+			if worst <= .94 { // Leave room for Calc's 0.01 mm rounding.
 				break
 			}
-			s.heights[i] = original
 		}
+		s.heights[i] = bestHeight
 	}
 	for i, row := range s.Rows {
 		for k := range row {

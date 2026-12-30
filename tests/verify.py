@@ -190,7 +190,8 @@ multi = convert("multi", html, [2, 5, 5, 4, 0, 0, 0, 0, 0, 0])
 payload = check_biff(multi, 2, 5, 4)
 assert payload.count(a) == 1 and b in payload and d in payload and c not in payload
 texts = ["FAKE-"+mid+"-END" for mid in
-         ("%20"*15, "%"*30, "&"*40, "&"*55, "&"*65, "…"*30, "—"*30)]
+         ("%20"*15, "%"*30, "&"*40, "&"*55, "&"*65, "…"*30, "—"*30,
+          "⸺"*30, "⸻"*30, "⸺"*80, "⸻"*80)]
 display = []
 for head in (False, True):
     html = "".join("<table><tr>"+("<th>" if head else "<td>")+x.replace("&", "&amp;")+
@@ -240,12 +241,16 @@ with ZipFile(READ / "multi.xlsx") as z:
 calc([sample, *display], "pdf")
 for path in [sample, *display]:
     pdf = READ / (path.stem+".pdf")
-    text = subprocess.check_output(["pdftotext", pdf, "-"], timeout=15).decode()
+    text = subprocess.check_output(["pdftotext", "-layout", pdf, "-"], timeout=15).decode()
     if path == sample:
         assert "00123" in text and "12345678901234567890" in text
     else:
-        assert text.count("END") == len(texts) and text.count("NEXT") == len(texts), text
-print("Calc PDF: sample, body and header, all 14 END markers visible")
+        pages = text.rstrip("\f").split("\f")
+        assert len(pages) == len(texts)
+        for expected, page in zip(texts, pages):
+            actual = "".join(page.split())
+            assert actual.count("NEXT") == 1 and actual.replace("NEXT", "") == expected, (pdf, expected, page)
+print(f"Calc PDF: sample, {2*len(texts)} body/header pages with exact text and NEXT")
 
 # Mixed progressive/sequential streams with several subsampling factors,
 # component modes and quantization tables. The original JPEG bytes must survive.
