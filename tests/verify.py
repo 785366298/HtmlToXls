@@ -193,6 +193,7 @@ texts = ["FAKE-"+mid+"-END" for mid in
          ("%20"*15, "%"*30, "&"*40, "&"*55, "&"*65, "…"*30, "—"*30,
           "⸺"*30, "⸻"*30, "⸺"*80, "⸻"*80)]
 texts.extend("FAKE-"+ch*count+"-END" for ch in "‱Ⅷ⇔⟺⑳Æ※" for count in (30,45))
+texts.extend("FAKE-"+ch*count+"-END" for ch in "↔↦↹⇌№☑☐☏▣☂℃℉✓✔✖✿℅™←→" for count in (20,30))
 display = []
 for head in (False, True):
     html = "".join("<table><tr>"+("<th>" if head else "<td>")+x.replace("&", "&amp;")+
@@ -283,6 +284,18 @@ for ph, mixed in heights:
     html += "<th>"+("FAKE"*375 if ph==1 else "NEXT")+"</table>"
 tiny = (1, 497)
 html += "<table><tr>"+"".join("<td>"+tag(make_image(8, h)) for h in tiny)+"</table>"
+merges = [(805,441,437), (532,503,0,503), (805,441,437,0,0), (1250,441,437,439)]
+merged_sources = []
+for group in merges:
+    html += f'<table><tr><td rowspan="{len(group)-1}">'+tag(make_image(8, group[0]))
+    sources = [(0, group[0])]
+    for row, ph in enumerate(group[1:]):
+        html += ("<tr>" if row else "")+"<td>"
+        if ph:
+            html += tag(make_image(8, ph))
+            sources.append((row, ph))
+    html += "</table>"
+    merged_sources.append(sources)
 anchors = convert("anchors", html)
 idx = -1
 tiny_index = len(width_cases)+len(heights)
@@ -291,6 +304,7 @@ for t, val in records(anchors):
     if t == 0x809 and val[2] == 16:
         idx += 1
         cols, rows = [], []
+        obj = 0
     elif t == 0x7d:
         cols.append((111 * (struct.unpack_from("<H", val, 4)[0] // 256)-1)/15)
     elif t == 0x208:
@@ -309,6 +323,11 @@ for t, val in records(anchors):
             ph = tiny[tiny_count]
             tiny_count += 1
             assert y2 > y1 and max(abs(y1-4),abs(y2-4-ph),abs(y2-y1-ph)) <= 1
+        elif idx > tiny_index:
+            row, ph = merged_sources[idx-tiny_index-1][obj]
+            obj += 1
+            top = sum(rows[:row])+4
+            assert max(rows)<=511 and max(abs(y1-top),abs(y2-top-ph),abs(y2-y1-ph))<=1, (idx,rows,y1,y2,ph)
         else:
             ph,mixed=heights[idx-len(width_cases)]
             top=28 if mixed else 4
@@ -327,7 +346,14 @@ with ZipFile(READ / "anchors.xlsx") as z:
     assert len(pair) == len(tiny)
     for ph, (_, img, w, h, x, y) in zip(tiny, pair):
         assert ph == img.height and h > 0 and max(abs(y-4),abs(y+h-4-ph),abs(h-ph)) <= 1
-print("XLS and Calc anchors: 2/10/20/50/256 columns, tall, mixed and 1+497 px rows within 1 px")
+    for i, sources in enumerate(merged_sources, tiny_index+2):
+        pictures = drawings(z, i)
+        shapes = xml(z, "drawings/drawing"+str(i))
+        assert len(sources)==len(pictures)==len(shapes)
+        for (row, ph), (_, img, w, h, x, y), shape in zip(sources,pictures,shapes):
+            assert int(shape.findtext("{*}from/{*}row"))==row and img.height==ph
+            assert max(abs(y-4),abs(y+h-4-ph),abs(h-ph))<=1, (i,row,y,h,ph)
+print("XLS and Calc anchors: 2/10/20/50/256 columns, tall, mixed, 1+497 px and merged rows within 1 px")
 
 # 10,000 x 20 x 1,000. Keep the source on disk only during this test.
 with tempfile.TemporaryDirectory(dir=BUILD, prefix="stress-") as tmp:

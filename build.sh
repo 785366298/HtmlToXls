@@ -12,6 +12,12 @@ unset PYTHONOPTIMIZE
 for tool in go python3 gcc libreoffice pdftotext objdump sha256sum; do
     command -v "$tool" >/dev/null || { echo "缺少 $tool" >&2; exit 1; }
 done
+release=v2.0.3
+for doc in README.md TASK.md; do
+    grep -Fq "# HtmlToXls $release" "$doc" && grep -Fq "${release#v}.0" "$doc" || {
+        echo "$doc 的产品版本或数字版本不一致" >&2; exit 1
+    }
+done
 go version
 go vet ./...
 go test -count=1 -timeout=120s -v ./... | tee build/linux-tests.txt
@@ -36,4 +42,4 @@ sha256sum build/HtmlToXls.exe | sed 's|  build/|  |' >build/HtmlToXls.sha256
 cp build/HtmlToXls.exe build/HtmlToXls.publish
 mv -f build/HtmlToXls.publish HtmlToXls.exe
 sha256sum -c build/HtmlToXls.sha256
-echo "HtmlToXls v2.0.2 全部检查通过"
+echo "HtmlToXls $release 全部检查通过"

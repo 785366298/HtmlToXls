@@ -122,7 +122,10 @@ func (e *entropy) block(dc, ac []byte, ss, se int, refine bool, mask *uint64) bo
 	}
 	return !e.failed
 }
-func (j *jpegState) entropy(scan, raw []byte) bool {
+
+// Consume exactly the expected MCUs, leaving the next marker (and its
+// optional fill) to the segment parser. Return -1 for an invalid scan.
+func (j *jpegState) entropy(scan, raw []byte) int {
 	n := int(scan[0])
 	sx, sy := 1, 1
 	if n == 1 {
@@ -136,10 +139,11 @@ func (j *jpegState) entropy(scan, raw []byte) bool {
 	restart := byte(0xd0)
 	for m := 0; m < mx*my; m++ {
 		if m > 0 && j.interval != 0 && m%j.interval == 0 {
-			if !e.align() || len(e.data) < 2 || e.data[0] != 255 || e.data[1] != restart {
-				return false
+			k := markerCode(e.data)
+			if !e.align() || k < 0 || e.data[k] != restart {
+				return -1
 			}
-			e.data = e.data[2:]
+			e.data = e.data[k+1:]
 			restart = 0xd0 | (restart+1)&7
 		}
 		for i := 0; i < n; i++ {
@@ -158,10 +162,13 @@ func (j *jpegState) entropy(scan, raw []byte) bool {
 					mask = &j.masks[id][m]
 				}
 				if !e.block(j.codes[0][sel>>4], j.codes[1][sel&15], ss, se, refine, mask) {
-					return false
+					return -1
 				}
 			}
 		}
 	}
-	return e.align() && len(e.data) == 0
+	if !e.align() {
+		return -1
+	}
+	return len(raw) - len(e.data)
 }

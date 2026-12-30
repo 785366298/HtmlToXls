@@ -48,6 +48,31 @@ func exifDate(d []byte) bool {
 	return err == nil
 }
 
+// TIFF tag numbers are local to an IFD. The pointer tag identifies the
+// subdirectory, with zero denoting the main image and its thumbnails.
+func exifFieldOK(parent, tag uint16, typ, count int, value []byte, order binary.ByteOrder) bool {
+	switch parent {
+	case 0:
+		switch tag {
+		case 0x0100, 0x0101: // ImageWidth, ImageLength
+			return count == 1 && (typ == 3 && order.Uint16(value) != 0 || typ == 4 && order.Uint32(value) != 0)
+		case 0x011a, 0x011b: // XResolution, YResolution
+			return typ == 5 && count == 1 && order.Uint32(value[4:]) != 0
+		case 0x0128: // ResolutionUnit: none, inch, centimeter
+			return typ == 3 && count == 1 && order.Uint16(value) >= 1 && order.Uint16(value) <= 3
+		}
+	case 0x8769: // Exif
+		if tag == 0xa001 { // ColorSpace
+			return typ == 3 && count == 1
+		}
+	case 0x8825: // GPS
+		if tag == 0 { // GPSVersionID
+			return typ == 1 && count == 4
+		}
+	}
+	return true
+}
+
 func exifOK(d []byte) bool {
 	if len(d) < 14 {
 		return false
@@ -65,7 +90,11 @@ func exifOK(d []byte) bool {
 		return false
 	}
 	offset := func(at int) int { return int(order.Uint32(d[at:])) }
-	queue := []int{offset(4)}
+	type directory struct {
+		pos    int
+		parent uint16
+	}
+	queue := []directory{{offset(4), 0}}
 	seen := map[int]bool{}
 	type region struct {
 		start, end int
@@ -75,7 +104,7 @@ func exifOK(d []byte) bool {
 	sizes := [...]int{0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8, 4}
 	remaining := len(d) / 12
 	for len(queue) > 0 {
-		pos := queue[0]
+		pos, parent := queue[0].pos, queue[0].parent
 		queue = queue[1:]
 		if pos < 8 || pos%2 != 0 || pos+6 > len(d) || seen[pos] {
 			return false
@@ -109,7 +138,7 @@ func exifOK(d []byte) bool {
 				}
 				regions = append(regions, region{at, at + size, false})
 			}
-			if typ == 2 && d[at+size-1] != 0 {
+			if typ == 2 && d[at+size-1] != 0 || !exifFieldOK(parent, tag, typ, count, d[at:at+size], order) {
 				return false
 			}
 			switch tag {
@@ -137,12 +166,12 @@ func exifOK(d []byte) bool {
 				if count != 1 || typ != 4 {
 					return false
 				}
-				queue = append(queue, offset(pos+8))
+				queue = append(queue, directory{offset(pos + 8), tag})
 			}
 			pos += 12
 		}
 		if next := offset(pos); next != 0 {
-			queue = append(queue, next)
+			queue = append(queue, directory{next, parent})
 		}
 	}
 	// Out-of-line values may share storage, but cannot cover any part of
@@ -297,7 +326,12 @@ func checkPNG(d []byte) bool {
 				}
 			}
 		case "tIME":
-			if size != 7 || b[2] < 1 || b[2] > 12 || b[3] < 1 || b[3] > 31 || b[4] > 23 || b[5] > 59 || b[6] > 60 {
+			if size != 7 || b[2] < 1 || b[2] > 12 || b[3] < 1 || b[4] > 23 || b[5] > 59 || b[6] > 60 {
+				return false
+			}
+			// Day zero of the following month includes the leap-year rules.
+			last := time.Date(int(be.Uint16(b)), time.Month(b[2])+1, 0, 0, 0, 0, 0, time.UTC)
+			if int(b[3]) > last.Day() {
 				return false
 			}
 		case "eXIf":
@@ -312,8 +346,18 @@ func checkPNG(d []byte) bool {
 				return false
 			}
 			palettes[key] = true
-			if (len(rest)-1)%(4*int(rest[0])/8+2) != 0 {
+			stride := 4*int(rest[0])/8 + 2
+			entries := rest[1:]
+			if len(entries)%stride != 0 {
 				return false
+			}
+			var previous uint16 = 65535
+			for end := stride; end <= len(entries); end += stride {
+				frequency := be.Uint16(entries[end-2 : end])
+				if frequency > previous {
+					return false
+				}
+				previous = frequency
 			}
 		case "iCCP", "tEXt", "zTXt", "iTXt":
 			_, rest, ok := keyword(b)

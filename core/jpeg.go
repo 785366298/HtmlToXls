@@ -1,7 +1,5 @@
 package core
 
-import "bytes"
-
 // Check segment structure and table references independently of the standard
 // decoder, which tolerates several malformed segments in otherwise readable data.
 type jpegState struct {
@@ -128,6 +126,20 @@ func (j *jpegState) scan(b []byte) bool {
 	}
 	return b[0] == 1 || blocks <= 10
 }
+
+// A marker may be prefixed by any number of FF fill bytes. FF 00 is
+// stuffed entropy data and is only accepted by entropy.read.
+func markerCode(d []byte) int {
+	i := 0
+	for i < len(d) && d[i] == 0xff {
+		i++
+	}
+	if i == 0 || i == len(d) || d[i] == 0 {
+		return -1
+	}
+	return i
+}
+
 func (j *jpegState) check(d []byte, headerOnly bool) []byte {
 	if len(d) < 4 || d[0] != 255 || d[1] != 216 {
 		return nil
@@ -137,15 +149,11 @@ func (j *jpegState) check(d []byte, headerOnly bool) []byte {
 	copyFrom := 0
 	for i := 2; i+1 < len(d); {
 		start := i
-		if d[i] != 255 {
+		k := markerCode(d[i:])
+		if k < 0 {
 			return nil
 		}
-		for i < len(d) && d[i] == 255 {
-			i++
-		}
-		if i >= len(d) {
-			return nil
-		}
+		i += k
 		m := d[i]
 		i++
 		if m == 0xd9 {
@@ -227,24 +235,11 @@ func (j *jpegState) check(d []byte, headerOnly bool) []byte {
 			if !j.scan(b) {
 				return nil
 			}
-			dataStart := i
-			for {
-				k := bytes.IndexByte(d[i:], 255)
-				if k < 0 {
-					return nil
-				}
-				i += k
-				if i+1 >= len(d) {
-					return nil
-				}
-				if d[i+1] != 0 && (d[i+1] < 0xd0 || d[i+1] > 0xd7) {
-					break
-				}
-				i += 2
-			}
-			if !j.entropy(b, d[dataStart:i]) {
+			consumed := j.entropy(b, d[i:])
+			if consumed < 0 {
 				return nil
 			}
+			i += consumed
 		default:
 			return nil
 		}

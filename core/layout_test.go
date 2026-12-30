@@ -7,7 +7,7 @@ import (
 )
 
 func TestWideGlyphs(t *testing.T) {
-	for _, r := range "‱Ⅷ⇔⟺⑳Æ※" {
+	for _, r := range "‱Ⅷ⇔⟺⑳Æ※↔↦↹⇌№☑☐☏▣☂℃℉✓✔✖✿℅™←→" {
 		text := "FAKE-" + strings.Repeat(string(r), 30) + "-END"
 		b := parsed(t, tableOf(text+"<td>NEXT"))
 		if err := b.Write(&faultWriter{1 << 20}); err != nil {
@@ -18,6 +18,61 @@ func TestWideGlyphs(t *testing.T) {
 		if c.Text != text || s.widths[0] < 72 || s.widths[0] > 80 ||
 			(strings.ContainsRune("‱Ⅷ⟺", r) && (!c.wrap || s.heights[0] <= 24)) {
 			t.Errorf("%c: width %d, height %d, cell %+v", r, s.widths[0], s.heights[0], c)
+		}
+	}
+}
+
+func TestMergedImageHeights(t *testing.T) {
+	cell := func(col, down, h int) Cell {
+		return Cell{Col: col, Across: 1, Down: down, images: []picture{{media: &media{w: 8, h: h}}}}
+	}
+	// The first height is the merged picture, then one per adjacent row.
+	// Zero denotes an empty row. In the 532 case only the middle row
+	// can grow, both outer rows already need all 511 px.
+	for _, group := range [][]int{
+		{805, 441, 437}, {751, 441, 437}, {831, 440, 438},
+		{831, 440, 434}, {501, 440, 438}, {683, 440, 439},
+		{532, 503, 0, 503}, {805, 441, 437, 0, 0}, {1250, 441, 437, 439},
+	} {
+		s := Sheet{Columns: 2, count: 1, Rows: make([][]Cell, len(group)-1)}
+		s.Rows[0] = []Cell{cell(0, len(s.Rows), group[0])}
+		source := []int{0}
+		for r, h := range group[1:] {
+			if h != 0 {
+				s.Rows[r] = append(s.Rows[r], cell(1, 1, h))
+				source = append(source, r)
+				s.count++
+			}
+		}
+		s.layout()
+		if len(s.pictures) != s.count {
+			t.Fatal(group, s.heights, len(s.pictures))
+		}
+		base := make([]int, len(s.Rows)+1)
+		for i, h := range s.heights {
+			if h < group[i+1]+8 || h > 511 {
+				t.Fatal(group, s.heights)
+			}
+			base[i+1] = base[i] + h
+		}
+		for i, p := range s.pictures {
+			a := p.anchor
+			origin := base[source[i]]
+			for _, calc := range []bool{false, true} {
+				coord := func(row, tick int) float64 {
+					y := base[row]*256 + s.heights[row]*tick
+					if calc {
+						rounded := func(v int) int { return (v*635 + 12*256) / (24 * 256) }
+						return float64(rounded(y)-rounded(origin*256)) * 24 / 635
+					}
+					return float64(y)/256 - float64(origin)
+				}
+				top, bottom := coord(a[2], a[3]), coord(a[6], a[7])
+				h := float64(p.h)
+				if math.Abs(top-4) > 1 || math.Abs(bottom-4-h) > 1 || math.Abs(bottom-top-h) > 1 {
+					t.Errorf("%v image %d Calc=%t rows %v: %.6f..%.6f", group, i, calc, s.heights, top, bottom)
+				}
+			}
 		}
 	}
 }

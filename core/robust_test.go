@@ -161,6 +161,9 @@ func TestMutate(t *testing.T) {
 		}
 	}
 	t.Logf("200 mutations, %d converted, %d rejected", ok, 200-ok)
+	if ok != 33 {
+		t.Errorf("seed 23: expected 33 successful conversions, got %d", ok)
+	}
 }
 func TestStress(t *testing.T) {
 	if testing.Short() {
@@ -282,6 +285,40 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 		child := func(fields []byte) []byte {
 			return entry(0x8769, 4, 1, fields[8:], 26)
 		}
+		gps := func(fields []byte) []byte {
+			return entry(0x8825, 4, 1, fields[8:], 26)
+		}
+		ascii := func(tag uint16) []byte { return entry(tag, 2, 2, []byte("X\x00"), 0) }
+		short := func(tag, v uint16) []byte {
+			b := make([]byte, 2)
+			order.PutUint16(b, v)
+			return entry(tag, 3, 1, b, 0)
+		}
+		res := make([]byte, 8)
+		order.PutUint32(res, 72)
+		order.PutUint32(res[4:], 1)
+		for _, tag := range []uint16{0x100, 0x101} {
+			check("dimension SHORT", "eXIf", short(tag, 2), true)
+			check("dimension LONG", "eXIf", entry(tag, 4, 1, res[:4], 0), true)
+			check("dimension ASCII", "eXIf", ascii(tag), false)
+			check("two dimensions", "eXIf", entry(tag, 3, 2, pair, 0), false)
+		}
+		for _, tag := range []uint16{0x11a, 0x11b} {
+			check("resolution", "eXIf", entry(tag, 5, 1, res, 26), true)
+			check("resolution ASCII", "eXIf", ascii(tag), false)
+			check("zero denominator", "eXIf", entry(tag, 5, 1, make([]byte, 8), 26), false)
+		}
+		for _, v := range []uint16{0, 1, 2, 3, 99} {
+			check("resolution unit", "eXIf", short(0x128, v), v >= 1 && v <= 3)
+		}
+		check("color space", "eXIf", child(short(0xa001, 1)), true)
+		check("uncalibrated", "eXIf", child(short(0xa001, 0xffff)), true)
+		check("color space ASCII", "eXIf", child(ascii(0xa001)), false)
+		check("GPS version", "eXIf", gps(entry(0, 1, 4, []byte{2, 3, 0, 0}, 0)), true)
+		check("short GPS version", "eXIf", gps(entry(0, 1, 1, []byte{2}, 0)), false)
+		check("GPS version type", "eXIf", gps(entry(0, 7, 4, []byte{2, 3, 0, 0}, 0)), false)
+		check("unknown private tag", "eXIf", ascii(0xc001), true)
+		check("tag zero outside GPS", "eXIf", ascii(0), true)
 		check("version", "eXIf", child(entry(0x9000, 7, 4, []byte("0232"), 0)), true)
 		check("short version", "eXIf", child(entry(0x9000, 7, 1, []byte("0"), 0)), false)
 		check("version type", "eXIf", child(entry(0x9000, 1, 4, []byte("0232"), 0)), false)
@@ -311,6 +348,17 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 		check("short palette", "sPLT", palette[:len(palette)-1], false)
 		check("zero channels", "sPLT", palette, true)
 		check("zero frequency", "sPLT", append(palette, make([]byte, len(record))...), true)
+		frequencies := func(freq ...uint16) []byte {
+			d := append([]byte("A\x00"), depth)
+			for _, v := range freq {
+				d = append(d, make([]byte, len(record)-2)...)
+				d = be.AppendUint16(d, v)
+			}
+			return d
+		}
+		check("ascending", "sPLT", frequencies(1, 65535), false)
+		check("late rise", "sPLT", frequencies(65535, 255, 256), false)
+		check("non-increasing", "sPLT", frequencies(65535, 256, 256, 255, 0, 0), true)
 		first := chunk("sPLT", palette)
 		second := bytes.Clone(palette)
 		second[len(second)-1] = 0
@@ -321,6 +369,20 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 	checkChunks("duplicate across depths", append(chunk("sPLT", append([]byte("A\x00\x08"), make([]byte, 6)...)),
 		chunk("sPLT", append([]byte("A\x00\x10"), make([]byte, 10)...))...), false)
 	check("text NUL", "tEXt", []byte("FAKE\x00A\x00B"), false)
+	for _, tc := range []struct {
+		year               uint16
+		month, day, second byte
+		good               bool
+	}{
+		{2024, 2, 28, 30, true}, {2024, 2, 29, 30, true},
+		{2024, 2, 30, 30, false}, {2024, 2, 31, 30, false},
+		{1900, 2, 29, 0, false}, {2000, 2, 29, 0, true},
+		{2023, 4, 31, 0, false}, {2023, 4, 30, 0, true},
+		{2016, 12, 31, 60, true}, {2016, 12, 31, 61, false},
+	} {
+		data := append(be.AppendUint16(nil, tc.year), tc.month, tc.day, 23, 59, tc.second)
+		check(fmt.Sprintf("timestamp %v", data), "tIME", data, tc.good)
+	}
 }
 
 func TestImages(t *testing.T) {
@@ -444,6 +506,63 @@ func TestJPEGSegments(t *testing.T) {
 		}
 	}
 }
+func TestJPEGRestartFill(t *testing.T) {
+	// A single gray MCU encodes independently after each DRI=1 reset.
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, image.NewGray(image.Rect(0, 0, 8, 8)), nil); err != nil {
+		t.Fatal(err)
+	}
+	base := buf.Bytes()
+	sof := bytes.Index(base, []byte{0xff, 0xc0})
+	sos := bytes.Index(base, []byte{0xff, 0xda})
+	scan := sos + 2 + int(be.Uint16(base[sos+2:]))
+	mcu := base[scan : len(base)-2]
+	header := bytes.Clone(base[:sos])
+	be.PutUint16(header[sof+7:], 80)
+	header = append(header, 0xff, 0xdd, 0, 4, 0, 1)
+	header = append(header, base[sos:scan]...)
+	check := func(name string, raw []byte, valid bool) {
+		t.Helper()
+		b := parsed(t, tableOf("A"+tagged("jpeg", raw)+"B"))
+		cell := b.Sheets[0].Rows[0][0]
+		if valid {
+			if b.Report != (Report{Sheets: 1, Rows: 1, Embedded: 1, Media: 1}) || cell.Text != "AB" ||
+				len(cell.images) != 1 || !bytes.Equal(cell.images[0].data, raw) {
+				t.Errorf("%s: expected original JPEG, got %+v", name, b.Report)
+			}
+		} else if b.Report != (Report{Sheets: 1, Rows: 1, Broken: 1}) || cell.Text != "A[图片: FAKE…]B" || len(cell.images) != 0 {
+			t.Errorf("%s: expected placeholder, got %+v", name, b.Report)
+		}
+	}
+	for _, fill := range []int{0, 1, 3} {
+		raw := bytes.Clone(header)
+		for i := 0; i < 10; i++ {
+			raw = append(raw, mcu...)
+			if i != 9 {
+				raw = append(raw, bytes.Repeat([]byte{0xff}, fill+1)...)
+				raw = append(raw, 0xd0+byte(i%8))
+			}
+		}
+		raw = append(raw, 0xff, 0xff, 0xd9)
+		check("restart and EOI fill", raw, true)
+		first := len(header) + len(mcu)
+		for _, code := range []byte{0xd1, 0, 0xd9} {
+			bad := bytes.Clone(raw)
+			bad[first+fill+1] = code
+			check("wrong restart, stuffing or early EOI", bad, false)
+		}
+		bad := bytes.Clone(raw)
+		bad[sos+5] = 2
+		check("wrong interval", bad, false)
+		bad = bytes.Clone(raw)
+		bad[first-1] &^= 1
+		check("bad pad bit before restart", bad, false)
+		check("missing restart", bytes.Join([][]byte{raw[:first], raw[first+fill+2:]}, nil), false)
+		check("truncated marker", raw[:first+fill+1], false)
+		check("trailing restart", append(bytes.Clone(raw[:len(raw)-2]), 0xd1, 0xff, 0xd9), false)
+	}
+}
+
 func TestLayoutAndNames(t *testing.T) {
 	b := parsed(t, "<title> :? </title><h1> 'FAKE:😀' </h1><table><tr><td>A<td><td>B<tr><td colspan=2 rowspan=0><td>C</table>")
 	if e := b.Write(&faultWriter{1 << 20}); e != nil {

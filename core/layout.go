@@ -26,8 +26,12 @@ func textPixels(s string) int {
 		case r == '‱' || r >= 0x2160 && r <= 0x217f || r >= 0x27f5 && r <= 0x27ff:
 			// Per ten thousand, Roman numerals and long arrows may exceed one em.
 			n += 21
+		case r >= 0x2100 && r <= 0x214f || r >= 0x2190 && r <= 0x21ff || r >= 0x25a0 && r <= 0x27bf:
+			// Letterlike symbols, arrows, geometric shapes, miscellaneous
+			// symbols and dingbats can use a wider fallback font in Calc.
+			n += 16
 		case r >= 0x2e80 || r >= 0x1100 && r <= 0x11ff || r >= 0x2460 && r <= 0x24ff ||
-			r >= 0x21d0 && r <= 0x21ff || strings.ContainsRune("…—―⋯‰※ÆŒ", r):
+			strings.ContainsRune("…—―⋯‰※ÆŒ", r):
 			n += 15
 		case strings.ContainsRune("W@%Ｍ", r):
 			n += 14
@@ -257,32 +261,27 @@ func verticalSpan(heights []int, origin, top, bottom int) (start, end ordinate, 
 	return start, end, worst
 }
 
-func (s *Sheet) position(i, origin int, c *Cell, place bool) float64 {
-	heights := s.heights[i : i+c.Down]
-	h := 0
-	for _, px := range heights {
-		h += px
-	}
-	width := s.areaWidth(c)
+// Padding for tick rounding must not change the scale or the intended
+// height of a picture. Save its targets before choosing the final grid.
+type verticalTarget struct {
+	row, top, bottom int
+}
+
+func (s *Sheet) imageTargets(i int, c *Cell, h int, targets []verticalTarget) []verticalTarget {
 	y := min(s.textHeight(c, i == 0 && s.Header)+4, h-5)
-	scale := imageScale(c, width, h-y-4)
-	worst := 0.0
+	scale := imageScale(c, s.areaWidth(c), h-y-4)
 	x := 4.0
 	for _, p := range c.images {
 		ph := max(1, int(math.Round(scale*float64(p.h))))
-		start, end, err := verticalSpan(heights, origin, y, y+ph)
-		worst = max(worst, err)
-		if !place {
-			continue
-		}
+		targets = append(targets, verticalTarget{i, y, y + ph})
 		// Round cumulative edges so individual rounding errors cannot add up.
 		right := x + max(1.0, scale*float64(p.w))
 		col, dx := s.horizontal(c.Col, c.Across, int(math.Round(x)), false)
 		col2, dx2 := s.horizontal(c.Col, c.Across, int(math.Round(right)), true)
-		s.pictures = append(s.pictures, shape{p, [8]int{col, dx, i + start.row, start.tick, col2, dx2, i + end.row, end.tick}})
+		s.pictures = append(s.pictures, shape{p, [8]int{col, dx, 0, 0, col2, dx2, 0, 0}})
 		x = right + 4
 	}
-	return worst
+	return targets
 }
 
 // After 24 pixels the fractional part of the Calc origin repeats. Keep
@@ -298,65 +297,60 @@ func (p *heightPlan) better(q *heightPlan) bool {
 	return q == nil || p.excess < q.excess || p.excess == q.excess && p.padding < q.padding
 }
 
-func (s *Sheet) placeImages() {
+// Score each target when all heights through its bottom are known. Replay
+// the same candidate's earlier heights and absolute origins for every merge.
+func (s *Sheet) planHeights(ending [][]verticalTarget, starts []bool, base []int, window int) *heightPlan {
+	origins := make([]int, len(s.heights))
 	const period = 24
-	plans := [period]*heightPlan{{}}
-	origin := 0
-	for i, row := range s.Rows {
-		var cells []*Cell
-		for k := range row {
-			if len(row[k].images) > 0 {
-				cells = append(cells, &row[k])
-			}
-		}
-		if len(cells) == 0 {
-			origin += s.heights[i]
+	plans := []*heightPlan{{}}
+	for i, targets := range ending {
+		if !starts[i] && len(targets) == 0 {
 			continue
 		}
-		// Leave room to quantize tiny pictures when adjacent wrapped text
-		// alone would saturate the row. A 511 px row has a 1.996 px tick.
-		if s.heights[i] == 511 {
-			required := 0
-			for _, c := range cells {
-				for _, p := range c.images {
-					required = max(required, p.h+8+s.textHeight(c, i == 0 && s.Header))
-				}
-			}
-			if required <= 503 {
-				s.heights[i] = 503
-			}
+		first := i
+		if len(targets) != 0 {
+			first = targets[0].row // appended in sheet order
 		}
 		original := s.heights[i]
-		var next [period]*heightPlan
-		for offset, prev := range plans {
+		limit := min(window, 511-original)
+		// For a merge, equal offsets with different individual row heights
+		// need not have equal ticks. Keep those choices distinct.
+		count := period
+		if starts[i] {
+			count *= limit + 1
+		}
+		next := make([]*heightPlan, count)
+		for _, prev := range plans {
 			if prev == nil {
 				continue
 			}
-			// Try 0..8 px first. When no common solution exists in that
-			// window, look for the first fit within one rounding period.
-			fit := false
-			for extra := 0; extra <= period && original+extra <= 511; extra++ {
+			for p := prev; p.prev != nil && p.row >= first; p = p.prev {
+				s.heights[p.row] = p.height
+				origins[p.row] = base[p.row] + p.prev.padding
+			}
+			origins[i] = base[i] + prev.padding
+			for extra := 0; extra <= limit; extra++ {
 				s.heights[i] = original + extra
 				worst := 0.0
-				for _, c := range cells {
-					worst = max(worst, s.position(i, origin+offset, c, false))
+				for _, t := range targets {
+					_, _, err := verticalSpan(s.heights[t.row:i+1], origins[t.row], t.top, t.bottom)
+					worst = max(worst, err)
 				}
-				fit = fit || worst <= 1
-				if extra <= 8 || fit {
-					k := (offset + extra) % period
-					plan := heightPlan{prev, i, original + extra, prev.padding + extra, prev.excess + max(0, worst-1)}
-					if plan.better(next[k]) {
-						next[k] = &plan
-					}
+				plan := heightPlan{prev, i, original + extra, prev.padding + extra, prev.excess + max(0, worst-1)}
+				k := plan.padding % period
+				if starts[i] {
+					k += extra * period
 				}
-				if extra >= 8 && fit {
-					break
+				if plan.better(next[k]) {
+					next[k] = &plan
 				}
+			}
+			for p := prev; p.prev != nil && p.row >= first; p = p.prev {
+				s.heights[p.row] = base[p.row+1] - base[p.row]
 			}
 		}
 		plans = next
 		s.heights[i] = original
-		origin += original
 	}
 	var best *heightPlan
 	for _, plan := range plans {
@@ -364,16 +358,80 @@ func (s *Sheet) placeImages() {
 			best = plan
 		}
 	}
+	return best
+}
+
+func (s *Sheet) placeImages() {
+	base := make([]int, len(s.Rows)+1)
+	coveredUntil := 0
+	for i, row := range s.Rows {
+		required := 0
+		for k := range row {
+			c := &row[k]
+			if len(c.images) == 0 {
+				continue
+			}
+			last := i + c.Down - 1
+			if last > i {
+				coveredUntil = max(coveredUntil, last+1)
+			}
+			for _, p := range c.images {
+				required = max(required, p.h+8+s.textHeight(c, i == 0 && s.Header))
+			}
+		}
+		// Leave room to quantize small pictures next to tall wrapped
+		// text, without taking any height away from a merged picture.
+		if i >= coveredUntil && s.heights[i] == 511 && required > 0 && required <= 503 {
+			s.heights[i] = 503
+		}
+		base[i+1] = base[i] + s.heights[i]
+	}
+	targets := make([]verticalTarget, 0, s.count)
+	for i, row := range s.Rows {
+		for k := range row {
+			c := &row[k]
+			if len(c.images) > 0 {
+				targets = s.imageTargets(i, c, base[i+c.Down]-base[i], targets)
+			}
+		}
+	}
+	// Heights can only grow. Rows below the initial bottom cannot
+	// influence either endpoint, even in a very long merged cell.
+	ending := make([][]verticalTarget, len(s.Rows))
+	starts := make([]bool, len(s.Rows))
+	for _, t := range targets {
+		last, _ := slices.BinarySearch(base, base[t.row]+t.bottom+1)
+		last--
+		ending[last] = append(ending[last], t)
+		if last > t.row {
+			starts[t.row] = true
+		}
+		// Both endpoint rows may already be at the cap. Padding anywhere
+		// between them shifts the bottom by the same number of pixels.
+		first, _ := slices.BinarySearch(base, base[t.row]+t.top+1)
+		first--
+		if first < last {
+			starts[first] = true
+		}
+		if last > first+1 {
+			middle := s.heights[first+1 : last]
+			starts[first+1+slices.Index(middle, slices.Min(middle))] = true
+		}
+	}
+	best := s.planHeights(ending, starts, base, 8)
+	if best.excess > 0 {
+		best = s.planHeights(ending, starts, base, 24)
+	}
 	for p := best; p.prev != nil; p = p.prev {
 		s.heights[p.row] = p.height
 	}
-	origin = 0
-	for i, row := range s.Rows {
-		for k := range row {
-			if len(row[k].images) > 0 {
-				s.position(i, origin, &row[k], true)
-			}
-		}
-		origin += s.heights[i]
+	for i, h := range s.heights {
+		base[i+1] = base[i] + h
+	}
+	for k, t := range targets {
+		a, b, _ := verticalSpan(s.heights[t.row:], base[t.row], t.top, t.bottom)
+		anchor := &s.pictures[k].anchor
+		anchor[2], anchor[3] = t.row+a.row, a.tick
+		anchor[6], anchor[7] = t.row+b.row, b.tick
 	}
 }
