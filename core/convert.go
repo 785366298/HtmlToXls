@@ -13,7 +13,8 @@ func ValidPath(path string) bool {
 	return path != "" && !strings.HasPrefix(path, "--") && strings.TrimSpace(path) != ""
 }
 func ValidOutput(path string) bool {
-	return ValidPath(path) && strings.EqualFold(filepath.Ext(path), ".xls")
+	ext := filepath.Ext(path)
+	return ValidPath(path) && len(ext) == len(".xls") && prefix(ext, ".xls")
 }
 
 type Progress func(string)

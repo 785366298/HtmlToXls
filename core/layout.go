@@ -23,7 +23,11 @@ func textPixels(s string) int {
 			n += 30
 		case r == '\u2e3b': // three-em dash
 			n += 45
-		case r >= 0x2e80 || r >= 0x1100 && r <= 0x11ff || strings.ContainsRune("…—―⋯‰", r):
+		case r == '‱' || r >= 0x2160 && r <= 0x217f || r >= 0x27f5 && r <= 0x27ff:
+			// Per ten thousand, Roman numerals and long arrows may exceed one em.
+			n += 21
+		case r >= 0x2e80 || r >= 0x1100 && r <= 0x11ff || r >= 0x2460 && r <= 0x24ff ||
+			r >= 0x21d0 && r <= 0x21ff || strings.ContainsRune("…—―⋯‰※ÆŒ", r):
 			n += 15
 		case strings.ContainsRune("W@%Ｍ", r):
 			n += 14
@@ -226,15 +230,25 @@ func verticalBounds(heights []int, px int) [2]ordinate {
 // Compare both ends jointly. A tick is always less than two pixels on
 // image rows, so the nearest bottom is within one pixel. A rounded-up
 // boundary in a merged area is tick zero of the following row.
-func verticalSpan(heights []int, top, bottom int) (start, end ordinate, worst float64) {
+func verticalSpan(heights []int, origin, top, bottom int) (start, end ordinate, worst float64) {
 	worst = math.Inf(1)
+	// Calc rounds absolute coordinates to 0.01 mm, including the row
+	// origin. One pixel is 635/24 such units at 96 dpi.
+	base := math.Round(float64(origin) * 635 / 24)
+	calcError := func(target int, err float64) float64 {
+		absolute := math.Round((float64(origin+target) + err) * 635 / 24)
+		return (absolute-base)*24/635 - float64(target)
+	}
 	ends := verticalBounds(heights, bottom)
 	for _, a := range verticalBounds(heights, top) {
+		ca := calcError(top, a.err)
 		for _, b := range ends {
 			if a.row > b.row || a.row == b.row && a.tick >= b.tick || math.Abs(b.err) > 1 {
 				continue
 			}
-			err := max(math.Abs(a.err), math.Abs(b.err), math.Abs(a.err-b.err))
+			cb := calcError(bottom, b.err)
+			err := max(math.Abs(a.err), math.Abs(b.err), math.Abs(a.err-b.err),
+				math.Abs(ca), math.Abs(cb), math.Abs(ca-cb))
 			if err < worst {
 				start, end, worst = a, b, err
 			}
@@ -243,7 +257,7 @@ func verticalSpan(heights []int, top, bottom int) (start, end ordinate, worst fl
 	return start, end, worst
 }
 
-func (s *Sheet) position(i int, c *Cell, place bool) float64 {
+func (s *Sheet) position(i, origin int, c *Cell, place bool) float64 {
 	heights := s.heights[i : i+c.Down]
 	h := 0
 	for _, px := range heights {
@@ -256,7 +270,7 @@ func (s *Sheet) position(i int, c *Cell, place bool) float64 {
 	x := 4.0
 	for _, p := range c.images {
 		ph := max(1, int(math.Round(scale*float64(p.h))))
-		start, end, err := verticalSpan(heights, y, y+ph)
+		start, end, err := verticalSpan(heights, origin, y, y+ph)
 		worst = max(worst, err)
 		if !place {
 			continue
@@ -270,7 +284,24 @@ func (s *Sheet) position(i int, c *Cell, place bool) float64 {
 	}
 	return worst
 }
+
+// After 24 pixels the fractional part of the Calc origin repeats. Keep
+// the least padding for each possible offset, preferring plans within one
+// pixel. This lets an earlier row absorb a rounding error at the 511 px cap.
+type heightPlan struct {
+	prev                 *heightPlan
+	row, height, padding int
+	excess               float64
+}
+
+func (p *heightPlan) better(q *heightPlan) bool {
+	return q == nil || p.excess < q.excess || p.excess == q.excess && p.padding < q.padding
+}
+
 func (s *Sheet) placeImages() {
+	const period = 24
+	plans := [period]*heightPlan{{}}
+	origin := 0
 	for i, row := range s.Rows {
 		var cells []*Cell
 		for k := range row {
@@ -279,6 +310,7 @@ func (s *Sheet) placeImages() {
 			}
 		}
 		if len(cells) == 0 {
+			origin += s.heights[i]
 			continue
 		}
 		// Leave room to quantize tiny pictures when adjacent wrapped text
@@ -295,27 +327,53 @@ func (s *Sheet) placeImages() {
 			}
 		}
 		original := s.heights[i]
-		bestHeight, bestError := original, math.Inf(1)
-		for extra := 0; extra <= 8 && original+extra <= 511; extra++ {
-			s.heights[i] = original + extra
-			worst := 0.0
-			for _, c := range cells {
-				worst = max(worst, s.position(i, c, false))
+		var next [period]*heightPlan
+		for offset, prev := range plans {
+			if prev == nil {
+				continue
 			}
-			if worst < bestError {
-				bestHeight, bestError = s.heights[i], worst
-			}
-			if worst <= .94 { // Leave room for Calc's 0.01 mm rounding.
-				break
+			// Try 0..8 px first. When no common solution exists in that
+			// window, look for the first fit within one rounding period.
+			fit := false
+			for extra := 0; extra <= period && original+extra <= 511; extra++ {
+				s.heights[i] = original + extra
+				worst := 0.0
+				for _, c := range cells {
+					worst = max(worst, s.position(i, origin+offset, c, false))
+				}
+				fit = fit || worst <= 1
+				if extra <= 8 || fit {
+					k := (offset + extra) % period
+					plan := heightPlan{prev, i, original + extra, prev.padding + extra, prev.excess + max(0, worst-1)}
+					if plan.better(next[k]) {
+						next[k] = &plan
+					}
+				}
+				if extra >= 8 && fit {
+					break
+				}
 			}
 		}
-		s.heights[i] = bestHeight
+		plans = next
+		s.heights[i] = original
+		origin += original
 	}
+	var best *heightPlan
+	for _, plan := range plans {
+		if plan != nil && plan.better(best) {
+			best = plan
+		}
+	}
+	for p := best; p.prev != nil; p = p.prev {
+		s.heights[p.row] = p.height
+	}
+	origin = 0
 	for i, row := range s.Rows {
 		for k := range row {
 			if len(row[k].images) > 0 {
-				s.position(i, &row[k], true)
+				s.position(i, origin, &row[k], true)
 			}
 		}
+		origin += s.heights[i]
 	}
 }

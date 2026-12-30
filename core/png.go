@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"hash/crc32"
 	"io"
+	"sort"
+	"time"
 	"unicode/utf8"
 )
 
@@ -19,18 +21,33 @@ func inflate(d []byte, limit int) ([]byte, bool) {
 	z.Close()
 	return out, e == nil && src.Len() == 0 && len(out) <= limit
 }
-func keyword(d []byte) ([]byte, bool) {
+func keyword(d []byte) (string, []byte, bool) {
 	k, rest, ok := bytes.Cut(d, []byte{0})
 	if !ok || len(k) == 0 || len(k) > 79 || k[0] == 32 || k[len(k)-1] == 32 || bytes.Contains(k, []byte("  ")) {
-		return nil, false
+		return "", nil, false
 	}
 	for _, v := range k {
 		if v < 32 || v >= 127 && v < 161 {
-			return nil, false
+			return "", nil, false
 		}
 	}
-	return rest, true
+	return string(k), rest, true
 }
+
+func exifDate(d []byte) bool {
+	const layout = "2006:01:02 15:04:05"
+	if len(d) != len(layout)+1 || d[len(layout)] != 0 {
+		return false
+	}
+	// Exif permits blank dates with or without the colon separators.
+	value := string(d[:len(layout)])
+	if value == "    :  :     :  :  " || value == "                   " {
+		return true
+	}
+	_, err := time.Parse(layout, value)
+	return err == nil
+}
+
 func exifOK(d []byte) bool {
 	if len(d) < 14 {
 		return false
@@ -50,6 +67,11 @@ func exifOK(d []byte) bool {
 	offset := func(at int) int { return int(order.Uint32(d[at:])) }
 	queue := []int{offset(4)}
 	seen := map[int]bool{}
+	type region struct {
+		start, end int
+		directory  bool
+	}
+	var regions []region
 	sizes := [...]int{0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8, 4}
 	remaining := len(d) / 12
 	for len(queue) > 0 {
@@ -65,11 +87,14 @@ func exifOK(d []byte) bool {
 		if n < 1 || remaining < 0 || pos+n*12+4 > len(d) {
 			return false
 		}
+		regions = append(regions, region{pos - 2, pos + n*12 + 4, true})
+		var previous uint16
 		for j := 0; j < n; j++ {
 			tag, typ := order.Uint16(d[pos:]), int(order.Uint16(d[pos+2:]))
-			if typ == 0 || typ >= len(sizes) {
+			if j > 0 && tag <= previous || typ == 0 || typ >= len(sizes) {
 				return false
 			}
+			previous = tag
 			count := offset(pos + 4)
 			if count == 0 || count > len(d)/sizes[typ] {
 				return false
@@ -82,11 +107,25 @@ func exifOK(d []byte) bool {
 				if at < 8 || at%2 != 0 || at > len(d)-size {
 					return false
 				}
+				regions = append(regions, region{at, at + size, false})
 			}
 			if typ == 2 && d[at+size-1] != 0 {
 				return false
 			}
 			switch tag {
+			case 0x0132, 0x9003, 0x9004: // DateTime, DateTimeOriginal, DateTimeDigitized
+				if typ != 2 || !exifDate(d[at:at+size]) {
+					return false
+				}
+			case 0x9000, 0xa000: // ExifVersion, FlashpixVersion
+				if typ != 7 || count != 4 {
+					return false
+				}
+				for _, v := range d[at : at+4] {
+					if v < '0' || v > '9' {
+						return false
+					}
+				}
 			case 0x0112: // Orientation is a single SHORT in the range 1..8.
 				if typ != 3 || count != 1 {
 					return false
@@ -106,6 +145,20 @@ func exifOK(d []byte) bool {
 			queue = append(queue, next)
 		}
 	}
+	// Out-of-line values may share storage, but cannot cover any part of
+	// an IFD, including one discovered later through a subdirectory pointer.
+	sort.Slice(regions, func(i, j int) bool { return regions[i].start < regions[j].start })
+	dirEnd, valueEnd := 0, 0
+	for _, r := range regions {
+		if r.start < dirEnd || r.directory && r.start < valueEnd {
+			return false
+		}
+		if r.directory {
+			dirEnd = r.end
+		} else {
+			valueEnd = max(valueEnd, r.end)
+		}
+	}
 	return true
 }
 
@@ -119,6 +172,7 @@ func checkPNG(d []byte) bool {
 		return false
 	}
 	seen := map[string]bool{}
+	palettes := map[string]bool{}
 	pal := 0
 	ended := false
 	var stream []byte
@@ -253,15 +307,16 @@ func checkPNG(d []byte) bool {
 		case "sPLT":
 			// Only the palette name is text. Each binary entry holds RGBA
 			// samples followed by a two-byte frequency.
-			rest, ok := keyword(b)
-			if !ok || idat || len(rest) < 2 || rest[0] != 8 && rest[0] != 16 {
+			key, rest, ok := keyword(b)
+			if !ok || idat || palettes[key] || len(rest) < 2 || rest[0] != 8 && rest[0] != 16 {
 				return false
 			}
+			palettes[key] = true
 			if (len(rest)-1)%(4*int(rest[0])/8+2) != 0 {
 				return false
 			}
 		case "iCCP", "tEXt", "zTXt", "iTXt":
-			rest, ok := keyword(b)
+			_, rest, ok := keyword(b)
 			if !ok {
 				return false
 			}

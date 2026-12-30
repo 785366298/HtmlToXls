@@ -36,4 +36,4 @@ sha256sum build/HtmlToXls.exe | sed 's|  build/|  |' >build/HtmlToXls.sha256
 cp build/HtmlToXls.exe build/HtmlToXls.publish
 mv -f build/HtmlToXls.publish HtmlToXls.exe
 sha256sum -c build/HtmlToXls.sha256
-echo "HtmlToXls v2.0.1 全部检查通过"
+echo "HtmlToXls v2.0.2 全部检查通过"

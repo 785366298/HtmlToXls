@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"image"
+	"image/color"
 	"image/draw"
 	"image/gif"
 	"image/jpeg"
@@ -19,9 +20,10 @@ var le = binary.LittleEndian
 var be = binary.BigEndian
 
 const (
-	perFile   = 2 << 20
-	perBook   = 32 << 20
-	perPixels = 4_000_000
+	perFile    = 2 << 20
+	perBook    = 32 << 20
+	perPixels  = 4_000_000
+	bookPixels = 40_000_000
 )
 
 type media struct {
@@ -101,7 +103,7 @@ func (b *Book) image(s *Sheet, c *Cell, src, alt string) string {
 		return skip(&r.Broken)
 	}
 	pixels := config.Width * config.Height
-	if pixels > perPixels || b.images.pixels+pixels > 40_000_000 {
+	if pixels > perPixels || b.images.pixels+pixels > bookPixels {
 		return skip(&r.Limit)
 	}
 	b.images.pixels += pixels
@@ -112,20 +114,28 @@ func (b *Book) image(s *Sheet, c *Cell, src, alt string) string {
 		}
 		_, err = png.Decode(bytes.NewReader(data))
 	case "image/gif":
-		filtered, frames := checkGIF(data)
-		if frames < 1 {
+		frame, status := checkGIF(data, &b.images)
+		switch status {
+		case gifBroken:
 			return skip(&r.Broken)
-		}
-		if frames > 1 {
+		case gifLimit:
+			return skip(&r.Limit)
+		case gifMulti:
 			return skip(&r.Unsupported)
 		}
 		var im image.Image
-		im, err = gif.Decode(bytes.NewReader(filtered))
+		im, err = gif.Decode(bytes.NewReader(frame.data))
 		if err == nil {
 			var out bytes.Buffer
 			bounds := image.Rect(0, 0, config.Width, config.Height)
 			if im.Bounds() != bounds {
 				canvas := image.NewNRGBA(bounds)
+				if frame.background >= 0 {
+					// The background always indexes the logical screen's palette,
+					// even if the frame supplies its own local color table.
+					bg := config.ColorModel.(color.Palette)[frame.background]
+					draw.Draw(canvas, bounds, image.NewUniform(bg), image.Point{}, draw.Src)
+				}
 				draw.Draw(canvas, im.Bounds(), im, im.Bounds().Min, draw.Src)
 				im = canvas
 			}
@@ -174,11 +184,49 @@ func (b *Book) image(s *Sheet, c *Cell, src, alt string) string {
 	return ""
 }
 
+type gifFrame struct {
+	data       []byte
+	background int // -1 for transparency or no global color table
+}
+
+type gifStatus int
+
+const (
+	gifBroken gifStatus = iota
+	gifSingle
+	gifMulti
+	gifLimit
+)
+
+// Validate every frame without retaining the decompressed animation.
+// Reading through EOF checks for the end code and any trailing whole bytes.
+func gifPixels(z *lzw.Reader, compressed []byte, size, colors, pixels int) bool {
+	src := bytes.NewReader(compressed)
+	z.Reset(src, lzw.LSB, size)
+	defer z.Close()
+	var buf [4096]byte
+	for {
+		n, err := z.Read(buf[:])
+		pixels -= n
+		if pixels < 0 {
+			return false
+		}
+		for _, v := range buf[:n] {
+			if int(v) >= colors {
+				return false
+			}
+		}
+		if err != nil {
+			return err == io.EOF && pixels == 0 && src.Len() == 0
+		}
+	}
+}
+
 // A plain-text extension consumes its control block. Strip both before
 // decoding the bitmap, so that control state cannot leak into the next image.
-func checkGIF(d []byte) ([]byte, int) {
+func checkGIF(d []byte, budget *imageBudget) (*gifFrame, gifStatus) {
 	if len(d) < 14 {
-		return nil, 0
+		return nil, gifBroken
 	}
 	palette := func(flag byte) int {
 		if flag&128 == 0 {
@@ -189,9 +237,11 @@ func checkGIF(d []byte) ([]byte, int) {
 	global := palette(d[10])
 	pos := 13 + global*3
 	if pos >= len(d) || global != 0 && int(d[11]) >= global {
-		return nil, 0
+		return nil, gifBroken
 	}
 	out := bytes.Clone(d[:pos])
+	background := -1
+	var decoder lzw.Reader
 	frames := 0
 	pending := -1
 	transparent := -1
@@ -218,20 +268,23 @@ func checkGIF(d []byte) ([]byte, int) {
 		pos++
 		switch d[start] {
 		case 0x3b:
-			if pending >= 0 || pos != len(d) {
-				return nil, 0
+			if pending >= 0 || pos != len(d) || frames == 0 {
+				return nil, gifBroken
 			}
-			return append(out, 0x3b), frames
+			if frames > 1 {
+				return nil, gifMulti
+			}
+			return &gifFrame{append(out, 0x3b), background}, gifSingle
 		case 0x21:
 			if pos+2 > len(d) {
-				return nil, 0
+				return nil, gifBroken
 			}
 			label := d[pos]
 			pos++
 			switch label {
 			case 0xf9:
 				if pending >= 0 || pos+6 > len(d) || d[pos] != 4 || d[pos+5] != 0 || d[pos+1]&0xe0 != 0 || d[pos+1]>>2&7 > 3 {
-					return nil, 0
+					return nil, gifBroken
 				}
 				pending = start
 				if d[pos+1]&1 != 0 {
@@ -241,29 +294,29 @@ func checkGIF(d []byte) ([]byte, int) {
 				continue
 			case 0x01:
 				if pos+13 > len(d) || d[pos] != 12 || int(d[pos+11]) >= global || int(d[pos+12]) >= global || transparent >= global {
-					return nil, 0
+					return nil, gifBroken
 				}
 				pending = -1
 				transparent = -1
 			case 0xff:
 				if d[pos] != 11 {
-					return nil, 0
+					return nil, gifBroken
 				}
 			case 0xfe:
 			default:
-				return nil, 0
+				return nil, gifBroken
 			}
 			if _, ok := subBlocks(false); !ok {
-				return nil, 0
+				return nil, gifBroken
 			}
 		case 0x2c:
 			if pos+9 > len(d) {
-				return nil, 0
+				return nil, gifBroken
 			}
 			u := func(i int) int { return int(le.Uint16(d[i:])) }
 			w, h := u(pos+4), u(pos+6)
 			if w == 0 || h == 0 || w+u(pos) > u(6) || h+u(pos+2) > u(8) {
-				return nil, 0
+				return nil, gifBroken
 			}
 			colors := palette(d[pos+8])
 			pos += 9 + colors*3
@@ -271,22 +324,28 @@ func checkGIF(d []byte) ([]byte, int) {
 				colors = global
 			}
 			if colors == 0 || transparent >= colors || pos >= len(d) || d[pos] < 2 || d[pos] > 8 {
-				return nil, 0
+				return nil, gifBroken
 			}
 			size := int(d[pos])
 			pos++
 			compressed, ok := subBlocks(true)
 			if !ok {
-				return nil, 0
+				return nil, gifBroken
 			}
 			frames++
+			// The logical screen was charged before parsing the first frame.
+			if frames > 1 {
+				if budget.pixels+w*h > bookPixels {
+					return nil, gifLimit
+				}
+				budget.pixels += w * h
+			}
+			if !gifPixels(&decoder, compressed, size, colors, w*h) {
+				return nil, gifBroken
+			}
 			if frames == 1 {
-				rd := bytes.NewReader(compressed)
-				zr := lzw.NewReader(rd, lzw.LSB, size)
-				count, e := io.Copy(io.Discard, io.LimitReader(zr, int64(w*h)+1))
-				zr.Close()
-				if e != nil || count != int64(w*h) || rd.Len() != 0 {
-					return nil, 0
+				if global > 0 && transparent < 0 {
+					background = int(d[11])
 				}
 				if pending >= 0 {
 					out = append(out, d[pending:pending+8]...)
@@ -296,8 +355,8 @@ func checkGIF(d []byte) ([]byte, int) {
 			pending = -1
 			transparent = -1
 		default:
-			return nil, 0
+			return nil, gifBroken
 		}
 	}
-	return nil, 0
+	return nil, gifBroken
 }

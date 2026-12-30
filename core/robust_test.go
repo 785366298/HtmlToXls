@@ -44,6 +44,8 @@ func malformed() []string {
 		"<table><caption><title>BAD</title></caption><tr><td>A</table>",
 		"<title>DOC</title><table><tr><title>FAKE</title><td>A</table>",
 		tableOf("A<table><tbody><title>BAD</title><tr><td>X</table>B"),
+		"<table><tr><待填/><td>NEXT</table>",
+		tableOf("A<中文>B<td>NEXT</中文>"),
 	}
 }
 func TestRejectAndProtect(t *testing.T) {
@@ -206,9 +208,9 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := buf.Bytes()
-	check := func(name, kind string, data []byte, good bool) {
+	checkChunks := func(name string, data []byte, good bool) {
 		t.Helper()
-		raw := bytes.Join([][]byte{p[:33], chunk(kind, data), p[33:]}, nil)
+		raw := bytes.Join([][]byte{p[:33], data, p[33:]}, nil)
 		b := parsed(t, tableOf("A"+tagged("png", raw)+"B"))
 		cell := b.Sheets[0].Rows[0][0]
 		if good {
@@ -219,6 +221,10 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 		} else if b.Report != (Report{Sheets: 1, Rows: 1, Broken: 1}) || cell.Text != "A[图片: FAKE…]B" || len(cell.images) != 0 {
 			t.Errorf("%s: expected placeholder, got %+v, %q", name, b.Report, cell.Text)
 		}
+	}
+	check := func(name, kind string, data []byte, good bool) {
+		t.Helper()
+		checkChunks(name, chunk(kind, data), good)
 	}
 	for _, order := range []binary.ByteOrder{le, be} {
 		// One TIFF directory entry. Up to four bytes live in the entry itself.
@@ -249,6 +255,38 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 		pair := make([]byte, 4)
 		order.PutUint16(pair, 1)
 		order.PutUint16(pair[2:], 8)
+		orientation := entry(0x112, 3, 1, pair, 0)
+		desc := entry(0x10e, 2, 2, []byte("A\x00"), 0)
+		two := func(a, b []byte) []byte {
+			d := bytes.Join([][]byte{a[:22], b[10:]}, nil)
+			order.PutUint16(d[8:], 2)
+			return d
+		}
+		check("sorted", "eXIf", two(desc, orientation), true)
+		check("unsorted", "eXIf", two(orientation, desc), false)
+		check("conflict", "eXIf", two(orientation, entry(0x112, 3, 1, pair[2:], 0)), false)
+		check("duplicate", "eXIf", two(orientation, orientation), false)
+		inside := entry(0x10e, 2, 6, nil, 0)
+		order.PutUint32(inside[18:], 14)
+		check("inside IFD", "eXIf", inside, false)
+		for _, tag := range []uint16{0x132, 0x9003, 0x9004} {
+			date := []byte("2024:05:06 07:08:09\x00")
+			check("date", "eXIf", entry(tag, 2, 20, date, 26), true)
+			check("unknown date", "eXIf", entry(tag, 2, 20, []byte("    :  :     :  :  \x00"), 26), true)
+			check("impossible date", "eXIf", entry(tag, 2, 20, []byte("2024:02:30 07:08:09\x00"), 26), false)
+			check("short date", "eXIf", entry(tag, 2, 2, []byte("A\x00"), 0), false)
+			check("date type", "eXIf", entry(tag, 7, 20, date, 26), false)
+			date[4] = '-'
+			check("date syntax", "eXIf", entry(tag, 2, 20, date, 26), false)
+		}
+		child := func(fields []byte) []byte {
+			return entry(0x8769, 4, 1, fields[8:], 26)
+		}
+		check("version", "eXIf", child(entry(0x9000, 7, 4, []byte("0232"), 0)), true)
+		check("short version", "eXIf", child(entry(0x9000, 7, 1, []byte("0"), 0)), false)
+		check("version type", "eXIf", child(entry(0x9000, 1, 4, []byte("0232"), 0)), false)
+		check("version digits", "eXIf", child(entry(0x9000, 7, 4, []byte("FAKE"), 0)), false)
+		check("nested duplicate", "eXIf", child(two(desc, desc)), false)
 		for _, count := range []uint32{0, 2, 0xffffffff} {
 			check("orientation count", "eXIf", entry(0x112, 3, count, pair, 0), false)
 		}
@@ -273,7 +311,15 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 		check("short palette", "sPLT", palette[:len(palette)-1], false)
 		check("zero channels", "sPLT", palette, true)
 		check("zero frequency", "sPLT", append(palette, make([]byte, len(record))...), true)
+		first := chunk("sPLT", palette)
+		second := bytes.Clone(palette)
+		second[len(second)-1] = 0
+		checkChunks("duplicate name", append(first, chunk("sPLT", second)...), false)
+		second[0] = 'f'
+		checkChunks("distinct names", append(first, chunk("sPLT", second)...), true)
 	}
+	checkChunks("duplicate across depths", append(chunk("sPLT", append([]byte("A\x00\x08"), make([]byte, 6)...)),
+		chunk("sPLT", append([]byte("A\x00\x10"), make([]byte, 10)...))...), false)
 	check("text NUL", "tEXt", []byte("FAKE\x00A\x00B"), false)
 }
 
@@ -295,7 +341,7 @@ func TestImages(t *testing.T) {
 	app := []byte{0x21, 255, 11, 'F', 'A', 'K', 'E', '0', '0', '0', '0', '0', '0', '0', 0}
 	gce := []byte{0x21, 0xf9, 4, 1, 0, 0, 1, 0}
 	for _, x := range [][]byte{plain, app, gce, append(bytes.Clone(gce), plain...)} {
-		if _, n := checkGIF(add(g, 19, x)); n != 1 {
+		if _, status := checkGIF(add(g, 19, x), &imageBudget{}); status != gifSingle {
 			t.Fatal("valid GIF rejected")
 		}
 	}

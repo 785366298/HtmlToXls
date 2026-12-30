@@ -81,6 +81,31 @@ func TestASCIITagNames(t *testing.T) {
 	}
 }
 
+func TestLiteralComparisonsAndCustomTags(t *testing.T) {
+	b := parsed(t, "甲<乙>丙<外层><h1>库存<阈值</h1>"+tableOf("NEXT")+"</外层>")
+	if len(b.Sheets) != 1 || b.Sheets[0].Name != "库存<阈值" || b.Sheets[0].Rows[0][0].Text != "NEXT" {
+		t.Fatal("comparison outside table affected the heading or table")
+	}
+	for _, test := range [][2]string{
+		{"库存<阈值", "库存<阈值"}, {"甲<乙>丙", "甲<乙>丙"}, {"A<待填/>B", "A<待填/>B"},
+		{"甲<乙>丙<乙>丁</乙>", "甲<乙>丙丁"},
+		{"<外层 k='1'>A<内层>甲<乙>丙</内层>B</外层>", "A甲<乙>丙B"},
+		{"甲<乙><!--</乙>--><script>'</乙>'</script><![CDATA[</乙>]]>", "甲<乙></乙>"},
+		{"<标A><b>库存<阈值</b>&amp;lt;</标a>", "库存<阈值&lt;"},
+		{"<甲>外<table><tr><td><甲>内</甲></table>文", "<甲>外文"},
+	} {
+		r := parsed(t, tableOf(test[0]+"<td>NEXT")).Sheets[0].Rows[0]
+		if len(r) != 2 || r[0].Text != test[1] || r[1].Text != "NEXT" {
+			t.Errorf("%q: got %+v", test[0], r)
+		}
+	}
+	for _, body := range []string{"<甲>x</乙>", "<甲>x<td>y</甲>", "<b><甲>x</b></甲>", "<甲><乙>x</甲></乙>"} {
+		if _, err := Parse(tableOf(body)); err == nil {
+			t.Errorf("accepted mismatched tags in %q", body)
+		}
+	}
+}
+
 func TestDoctypeAndTitle(t *testing.T) {
 	for _, decl := range []string{
 		"<!DOCTYPE html>", "<!dOcTyPe HTmL\tSyStEm 'about:legacy-compat' >",

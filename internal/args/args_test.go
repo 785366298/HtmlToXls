@@ -27,3 +27,23 @@ func TestRun(t *testing.T) {
 		}
 	}
 }
+
+func TestOutputSuffix(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "合成.html")
+	if err := os.WriteFile(src, []byte("<table><tr><td>FAKE</table>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, ext := range []string{".xls", ".XlS", ".XLS", ".xlſ", ".XLſ", ".xlsx", ".xls ", ".xls.bak"} {
+		dst := filepath.Join(dir, "中文 路径"+ext)
+		code, _ := Run([]string{src, dst, "--force"}, false)
+		_, err := os.Stat(dst)
+		if ext == ".xls" || ext == ".XlS" || ext == ".XLS" {
+			if code != 0 || err != nil {
+				t.Fatalf("%q: %d, %v", ext, code, err)
+			}
+		} else if code != 2 || !os.IsNotExist(err) {
+			t.Fatalf("unexpected publication for %q: %d, %v", ext, code, err)
+		}
+	}
+}

@@ -27,15 +27,66 @@ func span(a map[string]string, k string, maxValue int) (int, error) {
 }
 
 type content struct {
-	buf  strings.Builder
-	cell *Cell
+	buf   strings.Builder
+	cell  *Cell
+	marks []*customMark
 }
+
+// A non-ASCII initial letter can follow a literal less-than sign. Keep the
+// opening text until a real closing token pairs with it in the same frame.
+type customMark struct {
+	name, raw string
+	at        int
+	prev      *customMark
+}
+
+func (c *content) text() string {
+	body := c.buf.String()
+	var out strings.Builder
+	start := 0
+	for _, m := range c.marks {
+		if m.raw != "" {
+			out.WriteString(body[start:m.at])
+			out.WriteString(decode(m.raw))
+			start = m.at
+		}
+	}
+	if out.Len() == 0 {
+		return normalize(body)
+	}
+	out.WriteString(body[start:])
+	return normalize(out.String())
+}
+
 type frame struct {
-	name  string
-	svg   bool
-	out   *content
-	table *table
+	name    string
+	svg     bool
+	out     *content
+	table   *table
+	pending *customMark
 }
+
+func (f *frame) custom(a tag, raw string) error {
+	if !a.end {
+		m := &customMark{name: a.name, raw: raw, prev: f.pending}
+		f.pending = m
+		if c := f.out; c != nil {
+			m.at = c.buf.Len()
+			c.marks = append(c.marks, m)
+		}
+		return nil
+	}
+	for f.pending != nil {
+		m := f.pending
+		f.pending = m.prev
+		if m.name == a.name {
+			m.raw = ""
+			return nil
+		}
+	}
+	return fmt.Errorf("孤立或错配的结束标签 </%s>", a.name)
+}
+
 type parser struct {
 	book  *Book
 	stack []frame
@@ -76,7 +127,7 @@ func (p *parser) pop() error {
 	switch f.name {
 	case "td", "th":
 		c := f.out.cell
-		c.Text = normalize(f.out.buf.String())
+		c.Text = f.out.text()
 		if units(c.Text) > maxText {
 			return fmt.Errorf("单元格超过 32767 个 UTF-16 单元")
 		}
@@ -84,10 +135,10 @@ func (p *parser) pop() error {
 			return e
 		}
 	case "caption":
-		t.Name = normalize(f.out.buf.String())
+		t.Name = f.out.text()
 	case "h1":
 		if t == nil && p.book.heading == "" {
-			p.book.heading = normalize(f.out.buf.String())
+			p.book.heading = f.out.text()
 		}
 	case "thead", "tbody", "tfoot":
 		if e := t.finishGroup(false); e != nil {
@@ -127,6 +178,7 @@ func (p *parser) handle(a tag, s string) (int, error) {
 	}
 	t := f.table
 	f.name = n
+	f.pending = nil
 	switch n {
 	case "svg":
 		f.svg = true
@@ -253,7 +305,19 @@ func (p *parser) consume(s string) (int, error) {
 	}
 	a, n, e := readTag(s)
 	if e != nil {
+		if len(s) > 1 && s[1] >= 128 {
+			return 1, p.emit("<", true)
+		}
 		return 0, e
+	}
+	if a.name[0] >= 128 {
+		if a.self {
+			return n, p.emit(s[:n], false)
+		}
+		f := &p.stack[len(p.stack)-1]
+		if f.out != nil || f.table == nil {
+			return n, f.custom(a, s[:n])
+		}
 	}
 	k, e := p.handle(a, s[n:])
 	return n + k, e

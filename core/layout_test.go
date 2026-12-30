@@ -2,8 +2,25 @@ package core
 
 import (
 	"math"
+	"strings"
 	"testing"
 )
+
+func TestWideGlyphs(t *testing.T) {
+	for _, r := range "‱Ⅷ⇔⟺⑳Æ※" {
+		text := "FAKE-" + strings.Repeat(string(r), 30) + "-END"
+		b := parsed(t, tableOf(text+"<td>NEXT"))
+		if err := b.Write(&faultWriter{1 << 20}); err != nil {
+			t.Fatal(err)
+		}
+		s := b.Sheets[0]
+		c := &s.Rows[0][0]
+		if c.Text != text || s.widths[0] < 72 || s.widths[0] > 80 ||
+			(strings.ContainsRune("‱Ⅷ⟺", r) && (!c.wrap || s.heights[0] <= 24)) {
+			t.Errorf("%c: width %d, height %d, cell %+v", r, s.widths[0], s.heights[0], c)
+		}
+	}
+}
 
 func TestEightImageWidths(t *testing.T) {
 	for _, widths := range [][]int{
@@ -78,11 +95,57 @@ func TestOnePixelVerticalSpans(t *testing.T) {
 				return y
 			}
 			for y := first; y <= last; y++ {
-				start, end, _ := verticalSpan(heights, y, y+1)
+				start, end, _ := verticalSpan(heights, 0, y, y+1)
 				if pixels(end) <= pixels(start) || math.Abs(pixels(end)-float64(y+1)) > 1 {
 					t.Fatalf("rows %v, target %d..%d, got %+v..%+v", heights, y, y+1, start, end)
 				}
 			}
+		}
+	}
+}
+
+func TestCalcTallRowRounding(t *testing.T) {
+	// Exercise both the first row and fractional 0.01 mm origins after
+	// previous rows. Include rows where a one-pixel picture follows text.
+	for _, top := range []int{4, 24} {
+		s := Sheet{Columns: 2}
+		for h := 280; h <= 503; h++ {
+			c := Cell{Across: 1, Down: 1, images: []picture{{media: &media{w: 8, h: 1}}}}
+			if top == 24 {
+				c.Text, c.pixels = "FAKE", textPixels("FAKE")
+			}
+			s.Rows = append(s.Rows, []Cell{c, {
+				Col: 1, Across: 1, Down: 1, images: []picture{{media: &media{w: 8, h: h}}},
+			}})
+			s.count += 2
+		}
+		s.layout()
+		if len(s.pictures) != s.count {
+			t.Fatal("missing pictures")
+		}
+		origin := 0
+		for i, h := range s.heights {
+			if h < i+288 || h > 511 {
+				t.Fatalf("row %d: height %d", i, h)
+			}
+			// Integer 1/256 px -> rounded hundredths of a millimeter.
+			rounded := func(ticks int) int {
+				return ((origin*256+h*ticks)*2540 + 96*128) / (96 * 256)
+			}
+			for j, y := range []int{top, 4} {
+				p := s.pictures[i*2+j]
+				a := p.anchor
+				for _, coords := range [][2]float64{
+					{float64(a[3]*h) / 256, float64(a[7]*h) / 256},
+					{float64(rounded(a[3])-rounded(0)) * 96 / 2540, float64(rounded(a[7])-rounded(0)) * 96 / 2540},
+				} {
+					start, end := coords[0], coords[1]
+					if end <= start || math.Abs(start-float64(y)) > 1 || math.Abs(end-float64(y+p.h)) > 1 || math.Abs(end-start-float64(p.h)) > 1 {
+						t.Fatalf("row %d, image %d, origin %d, height %d, got %v", i, j, origin, h, coords)
+					}
+				}
+			}
+			origin += h
 		}
 	}
 }

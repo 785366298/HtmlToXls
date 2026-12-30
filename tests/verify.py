@@ -192,6 +192,7 @@ assert payload.count(a) == 1 and b in payload and d in payload and c not in payl
 texts = ["FAKE-"+mid+"-END" for mid in
          ("%20"*15, "%"*30, "&"*40, "&"*55, "&"*65, "…"*30, "—"*30,
           "⸺"*30, "⸻"*30, "⸺"*80, "⸻"*80)]
+texts.extend("FAKE-"+ch*count+"-END" for ch in "‱Ⅷ⇔⟺⑳Æ※" for count in (30,45))
 display = []
 for head in (False, True):
     html = "".join("<table><tr>"+("<th>" if head else "<td>")+x.replace("&", "&amp;")+
@@ -280,8 +281,12 @@ for n in width_cases:
 for ph, mixed in heights:
     html += "<table><tr><th>"+("FAKE" if mixed else "")+tag(make_image(8, ph))
     html += "<th>"+("FAKE"*375 if ph==1 else "NEXT")+"</table>"
+tiny = (1, 497)
+html += "<table><tr>"+"".join("<td>"+tag(make_image(8, h)) for h in tiny)+"</table>"
 anchors = convert("anchors", html)
 idx = -1
+tiny_index = len(width_cases)+len(heights)
+tiny_count = 0
 for t, val in records(anchors):
     if t == 0x809 and val[2] == 16:
         idx += 1
@@ -300,10 +305,15 @@ for t, val in records(anchors):
         if idx < len(width_cases):
             target = min(width_cases[idx]*70, round(sum(cols))-8)
             assert abs(x2-x1-target) <= 1, (idx,x1,x2,target)
+        elif idx == tiny_index:
+            ph = tiny[tiny_count]
+            tiny_count += 1
+            assert y2 > y1 and max(abs(y1-4),abs(y2-4-ph),abs(y2-y1-ph)) <= 1
         else:
             ph,mixed=heights[idx-len(width_cases)]
             top=28 if mixed else 4
             assert max(abs(y1-top),abs(y2-top-ph),abs(y2-y1-ph))<=1,(idx,y1,y2,ph)
+assert tiny_count == len(tiny)
 calc([anchors], "xlsx")
 with ZipFile(READ / "anchors.xlsx") as z:
     for i, n in enumerate(width_cases,1):
@@ -313,7 +323,11 @@ with ZipFile(READ / "anchors.xlsx") as z:
         (_, img, w, h, x, y), = drawings(z, i)
         top = 28 if mixed else 4
         assert max(abs(y-top),abs(y+h-top-ph),abs(h-ph)) <= 1,(i,y,h,ph)
-print("XLS and Calc anchors: 2/10/20/50/256 columns, tall and mixed rows within 1 px")
+    pair = drawings(z, tiny_index+1)
+    assert len(pair) == len(tiny)
+    for ph, (_, img, w, h, x, y) in zip(tiny, pair):
+        assert ph == img.height and h > 0 and max(abs(y-4),abs(y+h-4-ph),abs(h-ph)) <= 1
+print("XLS and Calc anchors: 2/10/20/50/256 columns, tall, mixed and 1+497 px rows within 1 px")
 
 # 10,000 x 20 x 1,000. Keep the source on disk only during this test.
 with tempfile.TemporaryDirectory(dir=BUILD, prefix="stress-") as tmp:
