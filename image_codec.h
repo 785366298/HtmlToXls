@@ -223,11 +223,15 @@ static ImageStatus png_info(Book *b, Media *m) {
     return ok ? GOOD : BAD;
 }
 
-/* For sequential JPEG validate the entropy coding without reconstructing
-   coefficients or changing the original stream. */
+/* Validate JPEG entropy coding without changing the original stream.
+   For progressive scans, track the last bit position per frequency and
+   one nonzero mask per block. Refinements need no actual pixel values. */
 typedef struct {
     const Byte *table[8];
     unsigned h[4], v[4], max_h, max_v, restart;
+    Byte level[4][64]; /* Al + 1, or zero before the first scan */
+    uint64_t *nonzero[4];
+    bool progressive;
 } Jpeg;
 typedef struct {
     const Byte *p, *end;
@@ -253,15 +257,18 @@ static unsigned jpeg_symbol(Scan *s, const Byte *table) {
     s->bad=true;
     return 0;
 }
-static bool jpeg_block(Scan *s, const Byte *dc, const Byte *ac) {
+static bool jpeg_dc(Scan *s, const Byte *dc) {
     unsigned size=jpeg_symbol(s,dc);
     if (s->bad || size>11) return false;
     while (size--) scan_bit(s);
+    return !s->bad;
+}
+static bool sequential_ac(Scan *s, const Byte *ac) {
     for (unsigned at=1;at<64;) {
         unsigned sym=jpeg_symbol(s,ac);
         if (s->bad) return false;
         if (!sym) break;
-        size=sym&15;
+        unsigned size=sym&15;
         if ((!size && sym!=240) || size>10) return false;
         at+=1+(sym>>4);
         if (at>64) return false;
@@ -269,47 +276,123 @@ static bool jpeg_block(Scan *s, const Byte *dc, const Byte *ac) {
     }
     return !s->bad;
 }
-static bool sequential_scan(const Media *m, const Jpeg *j, const Byte *d,
-                            const unsigned *components, const Byte *start, const Byte *end) {
+static bool progressive_ac(Scan *s, const Byte *ac, unsigned k, unsigned last,
+                           bool refine, uint64_t *nonzero, unsigned *eob) {
+    while (k<=last && !*eob) {
+        unsigned sym=jpeg_symbol(s,ac), run=sym>>4, size=sym&15;
+        if (s->bad || size>(refine ? 1u : 10u)) return false;
+        if (!size && run<15) {
+            /* An end-of-band run includes this block. */
+            *eob=1;
+            while (run--) *eob=2*(*eob)+scan_bit(s);
+            break;
+        }
+        if (refine && size) scan_bit(s); /* sign of a new coefficient */
+        for (;;) {
+            if (k>last) return false;
+            uint64_t bit=(uint64_t)1<<k++;
+            if (*nonzero & bit) {
+                scan_bit(s); /* correction bit, does not count towards run */
+                continue;
+            }
+            if (run) { --run; continue; }
+            if (size) {
+                *nonzero|=bit;
+                if (!refine) while (size--) scan_bit(s);
+            }
+            break; /* new coefficient, or the 16th zero of a ZRL */
+        }
+    }
+    if (*eob) {
+        if (refine)
+            for (;k<=last;++k) if ((*nonzero>>k)&1) scan_bit(s);
+        --*eob;
+    }
+    return !s->bad;
+}
+
+static bool jpeg_padding(const Scan *s) {
+    unsigned mask=(1u<<s->left)-1;
+    return !s->bad && (s->word&mask)==mask;
+}
+
+static ImageStatus jpeg_scan(const Media *m, Jpeg *j, const Byte *d,
+                             const unsigned *components, size_t *at) {
+    const Byte *params=d+1+2*d[0];
+    unsigned first=params[0], last=params[1], high=params[2]>>4, low=params[2]&15;
+    if (j->progressive) {
+        if (first>last || last>63 || (!first && last) || (first && d[0]!=1) ||
+            high>13 || low>13 || (high && high!=low+1)) return BAD;
+    } else if (first || last!=63 || high || low) return BAD;
+
+    for (unsigned k=0;k<d[0];++k) {
+        unsigned idx=components[k], dc=d[2+2*k]>>4, ac=d[2+2*k]&15;
+        if (dc>3 || ac>3 || (first && dc) || (!last && ac)) return BAD;
+        if ((!first && !high && !j->table[dc]) || (last && !j->table[4+ac])) return BAD;
+        Byte *level=j->level[idx];
+        if (first && !level[0]) return BAD; /* AC requires an initial DC scan */
+        for (unsigned f=first;f<=last;++f) {
+            if (level[f]!=(high ? high+1 : 0)) return BAD;
+            level[f]=(Byte)(low+1);
+        }
+    }
     unsigned h=1,v=1;
     if (d[0]==1) { h=j->h[components[0]]; v=j->v[components[0]]; }
     unsigned nx=(m->width*h+8*j->max_h-1)/(8*j->max_h);
     unsigned ny=(m->height*v+8*j->max_v-1)/(8*j->max_v);
-    Scan scan={.p=start,.end=end};
-    unsigned rst=0;
+    uint64_t **blocks=&j->nonzero[components[0]];
+    if (first && !*blocks) {
+        *blocks=calloc((size_t)nx*ny,sizeof(**blocks));
+        if (!*blocks) return NO_MEMORY;
+    }
+    Scan scan={.p=m->data+*at,.end=m->data+m->size};
+    unsigned rst=0, eob=0;
     for (unsigned i=0;i<nx*ny;++i) {
         if (i && j->restart && i%j->restart==0) {
+            if (eob || !jpeg_padding(&scan)) return BAD;
             scan.left=0;
-            if (end-scan.p<2 || *scan.p++!=255 || *scan.p++!=208+(rst++&7)) return false;
+            if (scan.p==scan.end || *scan.p++!=255) return BAD;
+            while (scan.p<scan.end && *scan.p==255) ++scan.p;
+            if (scan.p==scan.end || *scan.p++!=208+(rst++&7)) return BAD;
+        }
+        if (first) {
+            const Byte *ac=j->table[4+(d[2]&15)];
+            if (!progressive_ac(&scan,ac,first,last,high!=0,*blocks+i,&eob)) return BAD;
+            continue;
         }
         for (unsigned k=0;k<d[0];++k) {
             unsigned idx=components[k], table=d[2+2*k];
-            if (table>51 || (table&15)>3) return false;
             const Byte *dc=j->table[table>>4], *ac=j->table[4+(table&15)];
-            if (!dc || !ac) return false;
             unsigned count=d[0]==1 ? 1 : j->h[idx]*j->v[idx];
-            while (count--) if (!jpeg_block(&scan,dc,ac)) return false;
+            while (count--) {
+                if (high) scan_bit(&scan);
+                else if (!jpeg_dc(&scan,dc)) return BAD;
+                if (!j->progressive && !sequential_ac(&scan,ac)) return BAD;
+            }
         }
     }
-    return scan.p==end;
+    if (eob || !jpeg_padding(&scan)) return BAD;
+    *at=(size_t)(scan.p-m->data);
+    return GOOD;
 }
 
 /* JPEG stays byte-for-byte intact. Walk all marker segments and entropy
    scans, respecting stuffed FF00 and restart markers. */
-static ImageStatus jpeg_info(Book *b, Media *m) {
+static ImageStatus jpeg_stream(Book *b, Media *m, Jpeg *j) {
     const Byte *p=m->data;
     size_t n=m->size, at=2;
     if (n<4 || p[0]!=255 || p[1]!=216) return BAD;
-    unsigned components=0, scans=0, tables=0, used=0, seen=0;
-    Byte ids[4]={0};
-    Jpeg j={0};
-    bool progressive=false, huffman=false;
+    unsigned components=0, tables=0;
+    Byte ids[4]={0}, quant[4]={0};
     while (at<n) {
         if (p[at]!=255) return BAD;
         while (at<n && p[at]==255) ++at;
         if (at==n) return BAD;
         unsigned tag=p[at++];
-        if (tag==217) return at==n && scans && seen==(1u<<components)-1 ? GOOD : BAD;
+        if (tag==217) {
+            for (unsigned i=0;i<components;++i) if (!j->level[i][0]) return BAD;
+            return at==n && components ? GOOD : BAD;
+        }
         if (!tag || (tag>=208 && tag<=216) || n-at<2) return BAD;
         size_t len=be16(p+at);
         if (len<2 || len>n-at) return BAD;
@@ -317,35 +400,38 @@ static ImageStatus jpeg_info(Book *b, Media *m) {
         at+=len; len-=2;
         if (tag==0xc0 || tag==0xc1 || tag==0xc2) {
             if (components || len<6) return BAD;
-            components=d[5]; progressive=tag==0xc2;
+            components=d[5]; j->progressive=tag==0xc2;
             if (!components || components>4 || len!=6+3*components || d[0]!=8) return BAD;
             ImageStatus status=dimensions(b,m,be16(d+3),be16(d+1));
             if (status!=GOOD) return status;
             for (unsigned i=0;i<components;++i) {
                 ids[i]=d[6+3*i];
+                for (unsigned a=0;a<i;++a) if (ids[a]==ids[i]) return BAD;
                 unsigned h=d[7+3*i]>>4, v=d[7+3*i]&15, q=d[8+3*i];
                 if (!h || !v || h>4 || v>4 || q>3) return BAD;
-                j.h[i]=h; j.v[i]=v;
-                if (h>j.max_h) j.max_h=h;
-                if (v>j.max_v) j.max_v=v;
-                used|=1u<<q;
+                j->h[i]=h; j->v[i]=v;
+                if (h>j->max_h) j->max_h=h;
+                if (v>j->max_v) j->max_v=v;
+                quant[i]=(Byte)q;
             }
         } else if (tag==0xdb) {
             for (size_t k=0;k<len;) {
                 unsigned t=d[k++];
                 if ((t&15)>3 || t>19) return BAD;
                 tables|=1u<<(t&15);
-                k+=t>=16 ? 128 : 64;
-                if (k>len) return BAD;
+                unsigned step=t>=16 ? 2 : 1;
+                if (len-k<64*step) return BAD;
+                for (unsigned a=0;a<64;++a,k+=step)
+                    if (!(step==2 ? be16(d+k) : d[k])) return BAD;
             }
         } else if (tag==0xdd) {
             if (len!=2) return BAD;
-            j.restart=be16(d);
+            j->restart=be16(d);
         } else if (tag==0xc4) {
             for (size_t k=0;k<len;) {
                 if (len-k<17 || (d[k]&15)>3 || d[k]>19) return BAD;
                 unsigned table=d[k++];
-                j.table[(table>=16?4:0)+(table&15)]=d+k;
+                j->table[(table>=16?4:0)+(table&15)]=d+k;
                 unsigned count=0, left=1;
                 for (unsigned i=0;i<16;++i) {
                     unsigned c=d[k++]; count+=c;
@@ -353,33 +439,29 @@ static ImageStatus jpeg_info(Book *b, Media *m) {
                     left=left*2-c;
                 }
                 if (!count || count>256 || count>len-k) return BAD;
-                k+=count; huffman=true;
+                k+=count;
             }
         } else if (tag==0xda) {
-            if (!components || !huffman || (tables&used)!=used || len<6 ||
-                !d[0] || d[0]>components || len!=4u+2*d[0]) return BAD;
+            if (len<6 || !d[0] || d[0]>components || len!=4u+2*d[0]) return BAD;
             unsigned mask=0, order[4]={0};
             for (unsigned k=0;k<d[0];++k) {
                 unsigned i=0;
                 while (i<components && ids[i]!=d[1+2*k]) ++i;
-                if (i==components || (mask&(1u<<i))) return BAD;
+                if (i==components || (mask&(1u<<i)) || !(tables&(1u<<quant[i]))) return BAD;
                 order[k]=i; mask|=1u<<i;
             }
-            if (!progressive && (d[len-3] || d[len-2]!=63 || d[len-1] || (seen&mask))) return BAD;
-            if (d[len-3]>d[len-2] || d[len-2]>63) return BAD;
-            seen|=mask;
-            size_t start=at;
-            while (at+1<n) {
-                if (p[at]!=255) ++at;
-                else if (!p[at+1] || (p[at+1]>=208 && p[at+1]<=215)) at+=2;
-                else break;
-            }
-            if (at==start) return BAD;
-            if (!progressive && !sequential_scan(m,&j,d,order,p+start,p+at)) return BAD;
-            ++scans;
+            ImageStatus status=jpeg_scan(m,j,d,order,&at);
+            if (status!=GOOD) return status;
         }
     }
     return BAD;
+}
+
+static ImageStatus jpeg_info(Book *b, Media *m) {
+    Jpeg j={0};
+    ImageStatus status=jpeg_stream(b,m,&j);
+    for (unsigned i=0;i<4;++i) free(j.nonzero[i]);
+    return status;
 }
 
 static Byte *chunk(Byte *p, const char *type, size_t n) {

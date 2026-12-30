@@ -195,6 +195,53 @@ def check_export(path, expected, media):
     print(f"PASS Calc {path.stem}，{len(expected)} 表 {len(errors)} 图 {media} 媒体，内部引用、像素、锚点与尺寸，最大误差 {max(errors):.3f} px")
 
 
+def jpeg_scans(create):
+    # M6. The same synthetic 20x24 green rectangle and SOS edit as the audit.
+    good=picture("JPEG",(20,24),"green",progressive=True)
+    sequential=picture("JPEG",(20,24),"blue")  # Calc deduplicates identical pixels
+    noise=picture("JPEG",(33,27),"noise",progressive=True,restart_marker_blocks=2)
+    starts=[]
+    pos=0
+    while (pos:=good.find(b"\xff\xda",pos))!=-1:
+        pos+=2
+        starts.append(pos+int.from_bytes(good[pos:pos+2],"big"))
+    dc,ac,refine=starts[0],starts[1],starts[5]
+    assert good[dc-3:dc]==b"\x00\x00\x01" and good[ac-3:ac]==b"\x01\x05\x02"
+    assert good[refine-3:refine]==b"\x01\x3f\x21"
+
+    def edit(offset, value):
+        return good[:offset]+bytes([value])+good[offset+1:]
+
+    invalid=[
+        edit(dc-1,0xf1),   # Ah > 13
+        edit(dc-1,0x0e),   # Al > 13
+        edit(dc-1,0x21),   # refinement before initial DC
+        edit(dc-2,1),      # DC mixed with AC
+        good[:dc-3]+b"\x01\x05"+good[dc-1:],  # interleaved AC
+        edit(dc-4,0x30),   # undefined DC Huffman table
+        edit(ac-4,0x03),   # undefined AC Huffman table
+        edit(ac-2,64),     # spectral range
+        edit(refine-1,0x20),  # skipped refinement bit
+        edit(refine-1,0x10),  # wrong previous bit
+        edit(refine-1,0x00),  # repeated initial band
+        good[:ac]+good[ac+1:],  # truncated AC data, markers still intact
+        good[:refine]+b"\x00"+good[refine:],  # extra entropy byte
+        good[:-3]+good[-2:],  # shortened last scan with EOI
+    ]
+    assert len(invalid)==14
+    cases=[good,sequential,noise]+invalid
+    path=create("jpeg-scans","<table>"+"".join("<tr><td>A"+img(raw,"jpeg")+"B" for raw in cases)+"</table>",
+                [("Table1",[["AB"]]*3+[["A[图片: FAKE]B"]]*14,[])],
+                "3 张图片已嵌入（3 份媒体），14 张图片未嵌入（损坏 14，不支持 0，外部 0，超限 0）")
+    stream=workbook(path)
+    sheet,=[u32(v,0) for k,v in records(stream) if k==0x85]
+    assert sum(k==0x5d for k,_ in records(stream,sheet))==3
+    assert all(raw in stream for raw in (good,sequential,noise))
+    assert all(raw not in stream for raw in invalid)
+    print("PASS 渐进与顺序 JPEG 原字节和 OBJ，14 种扫描异常均占位并计损坏")
+    return path, (good,sequential,noise)
+
+
 def images(expected, example, run, sample):
     def create(name, html, grid, stats):
         src=example(name,html)
@@ -218,6 +265,7 @@ def images(expected, example, run, sample):
     unpack_art(pictures,[png,jpg,gif,noise])
     print("PASS PNG 每 76 字符 LF 折行、JPEG 每 76 字符 CRLF 折行，5 张嵌入、4 份媒体")
     data_uris(create)
+    scans,originals=jpeg_scans(create)
     wide=picture("PNG",(200,90),"orange")
     big=picture("PNG",(1184,400),"green")
     trans=picture("GIF",(32,20),"red",transparency=0)
@@ -259,6 +307,8 @@ def images(expected, example, run, sample):
     assert "1000 张图片已嵌入（1 份媒体），1 张图片未嵌入" in out and "超限 1" in out
     print("PASS 8 图/格、500 图/表、1000 图/簿与 2 MiB 文件限额")
     def inspect():
+        check_export(scans,[[(0,0,4,28,20,24,originals[0]),(0,1,4,28,20,24,originals[1]),
+                            (0,2,4,28,33,27,originals[2])]],3)
         check_export(pictures,[[(1,1,4,4,24,16,png),(1,1,32,4,20,24,jpg),(2,1,4,4,32,20,gif),
                                  (1,2,4,4,72,72,noise)],[(1,1,4,4,24,16,png)]],4)
         check_export(mixed,[[(0,0,4,4,200,90,wide),(2,0,4,28,32,20,trans),

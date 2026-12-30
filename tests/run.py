@@ -1,6 +1,7 @@
 """Integration fixtures are entirely synthetic (FAKE / example)."""
 from pathlib import Path
 import os
+import re
 import subprocess
 import resource
 import tempfile
@@ -31,6 +32,20 @@ def example(name, html):
     src = BUILD/(name+".html")
     src.write_text(html, encoding="utf-8")
     return src
+
+
+def release_metadata():
+    # Source-only build mirrors omit the release notes.
+    for name in ("README.md","TASK.md","progress-v11.md","build.sh"):
+        path=ROOT/name
+        if not path.exists() and name.endswith(".md"):
+            continue
+        text=path.read_text(encoding="utf-8")
+        assert "HtmlToXls v1.1.1" in text and not re.search(r"v1\.1(?!\.1\b)|1\.1\.0\.0", text),name
+        if name=="progress-v11.md":
+            assert "build/checksums.txt" in text and "build/allocations.txt" in text
+            assert not re.search(r"\b[a-fA-F0-9]{64}\b|\d+\s*(次|处)\s*(内存)?分配",text)
+    print("PASS 发布版本及摘要、分配注错记录引用")
 
 
 def validation():
@@ -108,17 +123,33 @@ def validation():
                 "<table><tr><td rowspan=2>A<tbody><tr><td>B</table>",
                 "<table><tbody><tr><td rowspan=2>A</tbody></table>",
                 "<table><tbody><tr><td>A</thead></table>"]
+        bad += [table(v) for v in (
+            "<svg><title><![CDATA[X</title></svg>", "<svg><title>X</svg>",
+            "A<!-->X<!--Y-->B", "A<!-->X<td>B<!--Y-->C", "A<!--->X<td>B<!--Y-->C",
+            "A<!--X--!>B<!--Y-->C", "A<!--X--!><td>B<!--Y-->C", "A<!--X<!--Y-->B",
+            "<b>A</i>", "A</script>B", "A</style>B", "</title>", "</textarea>",
+            "<b><i>A</b></i>", "A</span>", "<x-f>A</x-f.a>", "</br>", "</>",
+            "<b>A<td>B</b>", "<b>"+table("</b>")+"</b>",
+            # The nine wrong-end mutations previously accepted as valid.
+            "Name<b>F</i>", "FAKESECRETEXAMPL</script>E000", "4</style>2", "TOT</style>P",
+            "0<b>F</i>0123", "FAKESECRETEXAMPLE111</script>", "</script>Issuer",
+            "</style>12345678901234567890", "-</script>")]
+        bad += ["</script>"+table("X"), table("X")+"</style>",
+                "<table><caption><b>A</i></caption><tr><td>B</table>"]
         for case in bad:
             src.write_bytes(case if isinstance(case, bytes) else case.encode())
             message = run(src, dst, status=1)
             if case == "FAKE no table":
                 assert "未找到" in message
+            if isinstance(case,str) and case.startswith("<table><tr><td>A<!--"):
+                assert "注释" in message
             if isinstance(case, str) and len(case)>32767 and "xxxx" in case:
                 assert "32767" in message
             assert not dst.exists() and not list(t.glob(".html2xls-*"))
             dst.write_bytes(original)
             run(src, dst, "--force", status=1)
             assert dst.read_bytes() == original and not list(t.glob(".html2xls-*"))
+            assert src.read_bytes() == (case if isinstance(case, bytes) else case.encode())
             dst.unlink()
         print(f"PASS CLI 默认输出、同文件/软硬链接、覆盖保护、{len(bad)} 种异常输入及失败清理")
 
@@ -171,7 +202,8 @@ def fixtures():
     def add(name, html, sheets, images=0):
         src = example(name, html)
         out = run(src, src.with_suffix(".xls"), "--force")
-        assert f"{len(sheets)} 张表" in out and f"{images} 张图片未嵌入" in out
+        rows = sum(len(grid) for _,grid,_ in sheets)
+        assert f"{len(sheets)} 张表，{rows} 行" in out and f"{images} 张图片未嵌入" in out
         expected[src.with_suffix(".xls")] = sheets
 
     name = "例"*30
@@ -198,6 +230,43 @@ def fixtures():
     add("heading", "<h1>FAKE <em>测试</em></h1>"+table("  1 < 2 &amp; 3 > 2   "),
         [("FAKE 测试", [["1 < 2 & 3 > 2"]], [])])
     add("empty", table("&nbsp;"), [("Table1", [[""]], [])])
+    # H2/H4/H5 and M1. Compare fixed literals in both BIFF8 and Calc's XLSX.
+    add("markup", """<html><head><title>FAKE &Lt;</title><body>
+        <table><colgroup><col><col><tbody><tr>
+        <td>A<svg><title><![CDATA[X]]></title></svg>B<td>A<svg><title>X</title></svg>B
+        <td><svg><title><![CDATA[X]]></title></svg>
+        <td><svg><title>中&amp;<![CDATA[<&amp;>😀]]>尾</title></svg>
+        <td>A<!---->X<!--Y-->B<td>A<!-- <td> -- x -->B
+        <tr><td>&lt;|&Lt;|&LT;|&gt;|&Gt;|&GT;|&aMp;|&AMP;|&amp;
+        <td>&quot;&QUOT;&apos;&#39;&#x1F600;&nbsp;Z<td>&lT; &gT; &fake; &NbSp;
+        <td><img alt="&Lt; &aMp; &gt;"><td><B><i>A</I></b><br>Y
+        <td><p>A<p>B<ul><li>C<li>D</ul>
+        <tbody><tr><th>E<th>F</table></html>""",
+        [("FAKE ≪", [["AXB", "AXB", "X", "中&<&amp;>😀尾", "AXB", "AB"],
+                    ["<|≪|<|>|≫|>|&aMp;|&|&", "\"\"''😀 Z", "&lT; &gT; &fake; &NbSp;",
+                     "[图片: ≪ &aMp; >]", "A Y", "ABCD"], ["E", "F"]], [])], 1)
+    add("entity-names", table("1","&Lt;")+table("2","&lt;")+table("3","&LT;")+
+        table("4","&Gt;")+table("5","&gt;")+table("6","≫")+table("7","&aMp;"),
+        [("≪",[["1"]],[]), ("<",[["2"]],[]), ("< (2)",[["3"]],[]),
+         ("≫",[["4"]],[]), (">",[["5"]],[]), ("≫ (2)",[["6"]],[]), ("&aMp;",[["7"]],[])])
+    # The ten mutated cells which previously lost text or changed code points.
+    add("mutation-values", """<table><tr>
+        <td><svg><title><![CDATA[W]]></title></svg>6<td>-<svg><title><![CDATA[Z]]></title></svg>
+        <td>user@example<svg><title><![CDATA[T]]></title></svg>.com
+        <td>8<svg><title><![CDATA[O]]></title></svg><td><svg><title><![CDATA[A]]></title></svg>TOTP
+        <tr><td>Digit&Gt;s<td>user@example.&Lt;com<td>8&Gt;<td>FAKESECRETEXAMPL&Gt;E000<td>&Gt;PIN
+        </table>""", [("Table1",[["W6","-Z","user@exampleT.com","8O","ATOTP"],
+                                  ["Digit≫s","user@example.≪com","8≫","FAKESECRETEXAMPL≫E000","≫PIN"]],[])])
+    add("nested-tags", table("<div>外"+table("内")+"</div>部"),
+        [("Table1",[["外部"]],[]), ("Table2",[["内"]],[])])
+    add("span-tail", "<table><tr><td rowspan=0>A<td rowspan=3>B</table>"
+        "<table><tr><td rowspan=0 colspan=2>A<td rowspan=4>B<tr><td>C</table>"
+        "<table><tbody><tr><td rowspan=0 colspan=2>A<td>B<tr><td>C<tbody><tr><td>D</table>"
+        "<table><tr><td rowspan=0>X</table>",
+        [("Table1",[["A","B"],["",""],["",""]],["A1:A3","B1:B3"]),
+         ("Table2",[["A","","B",""],["","","","C"],["","","",""],["","","",""]],["A1:B4","C1:C4"]),
+         ("Table3",[["A","","B"],["","","C"],["D"]],["A1:B2"]),
+         ("Table4",[["X"]],[])])
     values = ["x"*4105+"😀FAKE", "例"*32767, "example"*3000+"🌍", "0"*1000, "尾"]
     add("long", "<table><tr>"+"".join("<td>"+v+"</td>" for v in values)+"</tr></table>",
         [("Table1", [values], [])])
@@ -271,6 +340,7 @@ def stress():
 
 
 if __name__ == "__main__":
+    release_metadata()
     validation()
     fixtures()
     stress()

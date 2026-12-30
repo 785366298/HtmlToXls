@@ -159,6 +159,8 @@ def compare_native(path, expected):
         cells={}
         refs=set()
         for k,d in records(stream,u32(sheet,0)):
+            if k==0x200:
+                assert (u32(d,4),u16(d,10))==(len(grid),max(map(len,grid))), (path.name,name)
             if k in (0xfd,0x201):
                 r,c=struct.unpack_from("<HH",d)
                 assert (r,c) not in cells

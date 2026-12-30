@@ -45,10 +45,16 @@ static bool output(void *arg, const void *data, size_t n) {
 }
 int main(void) {
     const char input[] = "<title>example</title><table><caption>FAKE</caption>"
-        "<tr><td rowspan=2>FAKE<img alt='example'> more text <img src='data:image/png;base64,"
+        "<tr><td rowspan=2><svg><title>FAKE</title></svg><img alt='example'> more text <img src='data:image/png;base64,"
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9\n"
         "HQAAAABJRU5ErkJggg=='>"
-        "<img src='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAkQBADs='><table>"
+        "<img src='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAkQBADs='>"
+        /* Synthetic 1x1 progressive JPEG exercises the AC coefficient map. */
+        "<img src='data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsL"
+        "DBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wgALCAABAAEBAREA/8QAFAAB"
+        "AAAAAAAAAAAAAAAAAAAAB//aAAgBAQAAAAE//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABBQJ//8QAFBAB"
+        "AAAAAAAAAAAAAAAAAAAAAP/aAAgBAQAGPwJ//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPyF//9oACAEBAAAA"
+        "EH//xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oACAEBAAE/EH//2Q=='><table>"
         "<tr><td>inner</td></tr></table></td><td>example</td></tr>"
         "<tr><td>example</td></tr></table>";
     size_t count = 0;
@@ -58,7 +64,7 @@ int main(void) {
         attempts = 0;
         bool ok = htx_convert(input,strlen(input),output,&wrote,&result);
         if (reject == 0) {
-            assert(ok && wrote && attempts>10 && result.embedded==2);
+            assert(ok && wrote && attempts>10 && result.embedded==3);
             count = attempts;
         } else {
             assert(!ok && !wrote && result.error);

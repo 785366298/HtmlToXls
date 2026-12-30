@@ -67,6 +67,7 @@ typedef struct Sheet {
 
     /* Parser state retained while visiting a nested table. */
     struct Sheet *parent;
+    size_t element_base;
     Text caption, value;
     bool in_caption, in_row, in_cell;
     bool caption_seen;

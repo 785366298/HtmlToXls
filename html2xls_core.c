@@ -11,7 +11,8 @@ typedef struct {
     Sheet *sheet;
     Text title, heading;
     Text *outside;
-    unsigned svg_depth;
+    Slice *elements;
+    size_t depth, capacity, svg_depth;
 } Parser;
 
 static bool fail(Book *b, const char *message) {
@@ -124,13 +125,17 @@ static uint32_t entity(const Byte **at, const Byte *end) {
     }
     while (p < end && p-*at < 10 && alpha(*p)) ++p;
     if (p < end && *p == ';') {
-        static const struct { const char *key; uint16_t code; } names[] = {
+        static const struct { char key[11]; uint16_t code; } names[] = {
             {"amp",'&'}, {"lt",'<'}, {"gt",'>'}, {"quot",'"'}, {"apos",39},
+            {"AMP",'&'}, {"LT",'<'}, {"GT",'>'}, {"QUOT",'"'},
+            {"Lt",0x226a}, {"Gt",0x226b}, {"COPY",169}, {"REG",174},
+            {"Tab",9}, {"NewLine",10},
             {"nbsp",0xa0}, {"ensp",0x2002}, {"emsp",0x2003}, {"copy",169}, {"reg",174},
             {"hellip",0x2026}, {"mdash",0x2014}, {"ndash",0x2013}
         };
+        size_t n=(size_t)(p-*at);
         for (size_t i=0; i<sizeof(names)/sizeof(*names); ++i) {
-            if (equal((Slice){*at,p}, names[i].key)) {
+            if (!names[i].key[n] && !memcmp(*at,names[i].key,n)) {
                 *at = p+1;
                 return names[i].code;
             }
@@ -162,14 +167,6 @@ static bool uri_space(unsigned c) {
 static Byte uri_char(Slice *src) {
     Byte c=*src->start++;
     if (c!='&') return c;
-    if (src->end-src->start>=4 && !memcmp(src->start,"Tab;",4)) {
-        src->start+=4;
-        return '\t';
-    }
-    if (src->end-src->start>=8 && !memcmp(src->start,"NewLine;",8)) {
-        src->start+=8;
-        return '\n';
-    }
     uint32_t code=entity(&src->start,src->end);
     return code>127 ? '?' : (Byte)code;
 }
@@ -458,6 +455,7 @@ static bool start_table(Parser *p) {
     Sheet *s = calloc(1,sizeof(*s));
     if (!s) return fail(b,MEMORY_ERROR);
     s->parent = p->sheet;
+    s->element_base = p->depth;
     s->index=b->result->sheets+1;
     b->sheets[b->result->sheets++] = p->sheet = s;
     return true;
@@ -530,17 +528,18 @@ static bool start_cell(Parser *p, const Tag *tag) {
     return true;
 }
 
-/* HTML rowspan=0 extends to the end of the current row group. */
+/* At an implicit table tail a positive span may have extended the group
+   beyond the last tr. At all explicit boundaries these counts must agree. */
 static bool end_group(Book *b, Sheet *s, bool implicit_tail) {
+    if (!implicit_tail && s->rows > s->tr_count)
+        return fail(b,"rowspan 不能跨越 thead、tbody 或 tfoot 行组");
     for (unsigned i=0; i<EXCEL_COLS; ++i) {
         if (!s->to_end[i]) continue;
         Merge *m = &s->merges[s->to_end[i]-1];
-        m->bottom = (uint16_t)(s->tr_count-1);
-        for (unsigned j=m->left; j<=m->right; ++j) s->occupied_until[j] = s->tr_count;
+        m->bottom = (uint16_t)(s->rows-1);
+        for (unsigned j=m->left; j<=m->right; ++j) s->occupied_until[j] = s->rows;
         s->to_end[i] = 0;
     }
-    if (!implicit_tail && s->rows > s->tr_count)
-        return fail(b,"rowspan 不能跨越 thead、tbody 或 tfoot 行组");
     return true;
 }
 
@@ -701,6 +700,94 @@ static Text *target(Parser *p) {
     if (p->sheet->in_caption) return &p->sheet->caption;
     return p->sheet->in_cell ? &p->sheet->value : NULL;
 }
+
+static bool same_name(Slice a, Slice b) {
+    if (a.end-a.start != b.end-b.start) return false;
+    while (a.start<a.end)
+        if (lower(*a.start++) != lower(*b.start++)) return false;
+    return true;
+}
+
+/* A list of complete, lowercase HTML names separated by spaces. */
+static bool named(Slice name, const char *list) {
+    while (*list) {
+        const Byte *q=name.start;
+        while (q<name.end && lower(*q)==(unsigned)*list) { ++q; ++list; }
+        if (q==name.end && (!*list || *list==' ')) return true;
+        while (*list && *list!=' ') ++list;
+        if (*list) ++list;
+    }
+    return false;
+}
+
+/* Table tags have their own state machine. Other optional end tags may
+   close at the end of their parent or before specific sibling elements. */
+static bool optional_end(Slice top, const Tag *next, bool boundary) {
+    if (equal(top,"html")) return !next;
+    if (equal(top,"body")) return !next || (next->closing && is(next,"html"));
+    if (equal(top,"head"))
+        return !next || (next->closing ? is(next,"html") :
+               !named(next->name,"base link meta title style script noscript template"));
+    if (!next || next->closing || boundary)
+        return named(top,"p li dt dd rt rp option optgroup colgroup");
+    if (equal(top,"li")) return is(next,"li");
+    if (named(top,"dt dd")) return named(next->name,"dt dd");
+    if (named(top,"rt rp")) return named(next->name,"rt rp");
+    if (equal(top,"option")) return named(next->name,"option optgroup");
+    if (equal(top,"optgroup")) return is(next,"optgroup");
+    if (equal(top,"colgroup")) return !is(next,"col");
+    return equal(top,"p") && named(next->name,
+        "address article aside blockquote details div dl fieldset figcaption figure footer form "
+        "h1 h2 h3 h4 h5 h6 header hgroup hr main menu nav ol p pre search section table ul");
+}
+
+static bool element(Parser *p, const Tag *tag, bool structural) {
+    Book *b=&p->book;
+    size_t base=p->sheet ? p->sheet->element_base : 0;
+    bool boundary=structural && (tag->closing || !is(tag,"table"));
+    while (p->depth>base) {
+        Slice top=p->elements[p->depth-1];
+        if (tag->closing && same_name(top,tag->name)) {
+            --p->depth;
+            if (is(tag,"svg")) --p->svg_depth;
+            return true;
+        }
+        if (p->svg_depth || !optional_end(top,tag,boundary)) break;
+        --p->depth;
+    }
+    if (structural) {
+        if (tag->self_closing) return fail(b,"表格标签不能自闭合");
+        if (p->svg_depth || (boundary && p->depth!=base))
+            return fail(b,"表格边界前有未闭合的标签");
+        return true;
+    }
+    if (tag->closing) return fail(b,"结束标签错配或缺少开始标签");
+    if (tag->self_closing || named(tag->name,
+        "area base br col embed hr img input link meta param source track wbr")) return true;
+    Slice *stack=reserve(p->elements,&p->capacity,p->depth+1,sizeof(*stack));
+    if (!stack) return fail(b,MEMORY_ERROR);
+    p->elements=stack;
+    stack[p->depth++]=tag->name;
+    if (is(tag,"svg")) ++p->svg_depth;
+    return true;
+}
+
+static bool comment(Book *b, const Byte **position, const Byte *end) {
+    const Byte *q=*position+4;
+    if ((q<end && *q=='>') || (end-q>=2 && q[0]=='-' && q[1]=='>'))
+        return fail(b,"HTML 注释开头有误");
+    while (end-q>=3) {
+        if (!memcmp(q,"-->",3)) {
+            *position=q+3;
+            return true;
+        }
+        if (end-q>=4 && (!memcmp(q,"--!>",4) || !memcmp(q,"<!--",4)))
+            return fail(b,"HTML 注释结束有误或含嵌套注释");
+        ++q;
+    }
+    return fail(b,"HTML 注释未闭合");
+}
+
 static bool parse(Parser *p, const Byte *cur, const Byte *end) {
     Book *b = &p->book;
     if (end-cur >= 3 && cur[0]==0xef && cur[1]==0xbb && cur[2]==0xbf) cur += 3;
@@ -708,10 +795,7 @@ static bool parse(Parser *p, const Byte *cur, const Byte *end) {
         if (!utf8(&q,end)) return fail(b,"输入含无效 UTF-8 或空字节，请另存为 UTF-8");
     while (cur < end) {
         if (end-cur >= 4 && !memcmp(cur,"<!--",4)) {
-            cur += 4;
-            while (end-cur >= 3 && memcmp(cur,"-->",3)) ++cur;
-            if (end-cur < 3) return fail(b,"HTML 注释未闭合");
-            cur += 3;
+            if (!comment(b,&cur,end)) return false;
             continue;
         }
         if (end-cur >= 9 && !memcmp(cur,"<![CDATA[",9)) {
@@ -741,8 +825,9 @@ static bool parse(Parser *p, const Byte *cur, const Byte *end) {
             return fail(b,"不支持的文档声明，请移除或改为 HTML 正文");
         }
         bool cell = p->sheet && p->sheet->in_cell;
-        if (*cur != '<' || end-cur < 2 || !(alpha(cur[1]) ||
-              (end-cur >= 3 && cur[1] == '/' && alpha(cur[2])))) {
+        if (end-cur>=2 && cur[0]=='<' && cur[1]=='/' && (end-cur<3 || !alpha(cur[2])))
+            return fail(b,"HTML 结束标签有误");
+        if (*cur != '<' || end-cur < 2 || !(alpha(cur[1]) || cur[1]=='/')) {
             const Byte *start = cur++;
             while (cur < end && *cur != '<') ++cur;
             Text *t = target(p);
@@ -753,8 +838,10 @@ static bool parse(Parser *p, const Byte *cur, const Byte *end) {
         if (!read_tag(&cur,end,&tag)) return fail(b,"HTML 标签或属性引号有误");
         if (tag.closing && tag.self_closing)
             return fail(b,"结束标签不能自闭合");
-        if (!tag.closing && (is(&tag,"script") || is(&tag,"style") ||
-                            is(&tag,"textarea") || is(&tag,"title"))) {
+        /* An SVG title is ordinary element content, including CDATA. Only
+           a document title can supply the fallback sheet name. */
+        if (!tag.closing && (is(&tag,"script") || is(&tag,"style") || is(&tag,"textarea") ||
+                            (is(&tag,"title") && !p->sheet && !p->svg_depth))) {
             Slice body;
             if (tag.self_closing || !raw_element(&cur,end,tag.name,&body))
                 return fail(b,"script、style 或文本标签未闭合或结束标签有误");
@@ -763,33 +850,24 @@ static bool parse(Parser *p, const Byte *cur, const Byte *end) {
             if (is(&tag,"textarea") && target(p) && !content(b,target(p),body,cell)) return false;
             continue;
         }
-        if (tag.self_closing && (is(&tag,"table") || is(&tag,"tr") ||
-                                is(&tag,"td") || is(&tag,"th") || is(&tag,"caption") ||
-                                is(&tag,"thead") || is(&tag,"tbody") || is(&tag,"tfoot")))
-            return fail(b,"表格标签不能自闭合");
-        if (p->svg_depth && (is(&tag,"td") || is(&tag,"th") || is(&tag,"tr") ||
-            is(&tag,"table") || is(&tag,"thead") || is(&tag,"tbody") || is(&tag,"tfoot")))
-            return fail(b,"单元格内 SVG 未闭合");
+        bool structural=named(tag.name,"table tr td th caption thead tbody tfoot");
+        if (!element(p,&tag,structural)) return false;
         if (is(&tag,"br") && !tag.closing && target(p)) {
             if (!append(b,target(p),' ',cell)) return false;
         } else if (is(&tag,"table") && !tag.closing) {
             if (!start_table(p)) return false;
         } else if (p->sheet) {
-            if (is(&tag,"svg") && !tag.self_closing) {
-                if (tag.closing) {
-                    if (!p->svg_depth) return fail(b,"SVG 结束标签不匹配");
-                    --p->svg_depth;
-                } else ++p->svg_depth;
-            }
             if (!table_tag(p,&tag)) return false;
         } else if (is(&tag,"h1")) {
-            p->outside = tag.closing || p->heading.len ? NULL : &p->heading;
-        } else if (is(&tag,"table") || is(&tag,"td") || is(&tag,"th") || is(&tag,"tr") ||
-                   is(&tag,"caption") || is(&tag,"thead") || is(&tag,"tbody") || is(&tag,"tfoot")) {
+            p->outside = tag.closing || tag.self_closing || p->heading.len ? NULL : &p->heading;
+        } else if (structural) {
             return fail(b,"表格标签不匹配");
         }
     }
     if (p->sheet) return fail(b,"表格未闭合，缺少 </table>");
+    while (p->depth)
+        if (!optional_end(p->elements[--p->depth],NULL,false))
+            return fail(b,"HTML 标签未闭合");
     if (!b->result->sheets) return fail(b,"未找到 HTML 表格（table）");
     return true;
 }
@@ -927,6 +1005,7 @@ static void release(Parser *p) {
     free(b->media);
     free(p->title.data);
     free(p->heading.data);
+    free(p->elements);
 }
 bool htx_convert(const void *html, size_t size, HtxWrite write_bytes,
                  void *context, HtxResult *result) {
