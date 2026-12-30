@@ -297,6 +297,23 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 		res := make([]byte, 8)
 		order.PutUint32(res, 72)
 		order.PutUint32(res[4:], 1)
+		for _, field := range []struct{ tag, value uint16 }{{0x103, 1}, {0x106, 2}, {0x115, 3}} {
+			check("image SHORT", "eXIf", short(field.tag, field.value), true)
+			check("image ASCII", "eXIf", ascii(field.tag), false)
+			check("image SHORT pair", "eXIf", entry(field.tag, 3, 2, pair, 0), false)
+		}
+		for _, tag := range []uint16{0xa002, 0xa003} {
+			check("pixel dimension SHORT", "eXIf", child(short(tag, 2)), true)
+			check("pixel dimension LONG", "eXIf", child(entry(tag, 4, 1, res[:4], 0)), true)
+			check("pixel dimension ASCII", "eXIf", child(ascii(tag)), false)
+			check("pixel dimension pair", "eXIf", child(entry(tag, 3, 2, pair, 0)), false)
+			check("pixel dimension outside Exif", "eXIf", ascii(tag), true)
+		}
+		for _, ref := range []string{"N\x00", "S\x00", "X\x00", "N", "N\x00\x00"} {
+			check("latitude ref", "eXIf", gps(entry(1, 2, uint32(len(ref)), []byte(ref), 0)), ref == "N\x00" || ref == "S\x00")
+		}
+		check("latitude ref SHORT", "eXIf", gps(short(1, 5)), false)
+		check("tag one outside GPS", "eXIf", short(1, 5), true)
 		for _, tag := range []uint16{0x100, 0x101} {
 			check("dimension SHORT", "eXIf", short(tag, 2), true)
 			check("dimension LONG", "eXIf", entry(tag, 4, 1, res[:4], 0), true)

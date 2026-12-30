@@ -11,7 +11,7 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 BUILD = Path("build")
 READ = BUILD / "readback"
@@ -120,6 +120,36 @@ def calc(files, fmt):
             assert result.returncode == 0 and dest.exists(), (f, result.stdout, result.stderr)
 
 
+def pdf_pages(pdf):
+    data = subprocess.check_output(["pdftotext", "-bbox", pdf, "-"], timeout=30)
+    return ET.fromstring(data).findall(".//{*}page")
+
+
+def page_text(page):
+    # Fallback fonts can reorder text in pdftotext's plain output. Estimate
+    # each baseline from its box, then read left to right within each line.
+    words = page.findall(".//{*}word")
+    neighbor, = [float(w.get("xMin")) for w in words if w.text == "NEXT"]
+    positions = []
+    for word in words:
+        if word.text != "NEXT":
+            assert float(word.get("xMax")) < neighbor, word.attrib
+            y = 0.8*float(word.get("yMax")) + 0.2*float(word.get("yMin"))
+            positions.append((y, float(word.get("xMin")), word.text))
+    lines = []
+    for y, x, text in sorted(positions):
+        if not lines or y - lines[-1][0] > 3.5:
+            lines.append((y, []))
+        lines[-1][1].append((x, text))
+    return "".join(t for _, line in lines for _, t in sorted(line))
+
+
+def render(pdf, page, dpi):
+    data = subprocess.check_output(["pdftoppm", "-r", str(dpi), "-f", str(page),
+                                    "-l", str(page), "-singlefile", pdf], timeout=15)
+    return Image.open(io.BytesIO(data)).convert("RGB")
+
+
 def xml(z, path):
     return ET.fromstring(z.read("xl/"+path+".xml"))
 
@@ -194,6 +224,12 @@ texts = ["FAKE-"+mid+"-END" for mid in
           "⸺"*30, "⸻"*30, "⸺"*80, "⸻"*80)]
 texts.extend("FAKE-"+ch*count+"-END" for ch in "‱Ⅷ⇔⟺⑳Æ※" for count in (30,45))
 texts.extend("FAKE-"+ch*count+"-END" for ch in "↔↦↹⇌№☑☐☏▣☂℃℉✓✔✖✿℅™←→" for count in (20,30))
+glyphs = ("↔№☑℃→™⟺Ⅷ‱⸺⸻…—⇄⇆⤔⟼⟷⟹⏩℞℗℘ℹ✉⚠⚙⬅⬆⬇⭢⭤⬜⬛"
+          "±≠≈≤≥⊕∈∩∪⊆∴∵⊗≔⌘∏⋆∫∬∠≪≫⋯ЖШЩЮФДЫМΩΔΘ–•§¶×ßæœ€$#*+=~^_|%&")
+assert len(glyphs) == 88
+texts.extend("FAKE-"+ch*n+"-END" for ch in glyphs for n in (30,45))
+visible = ["FAKE-"+ch*30+"-EHD" for ch in "⬅⬆⬇⬜⬛⏩"]
+texts.extend(visible)
 display = []
 for head in (False, True):
     html = "".join("<table><tr>"+("<th>" if head else "<td>")+x.replace("&", "&amp;")+
@@ -241,18 +277,45 @@ with ZipFile(READ / "multi.xlsx") as z:
         assert max(abs(w-img.width), abs(h-img.height)) <= 1, (w,h,img.size)
     print("Calc multi: 2 sheets, 5 pictures / 4 BLIPs, pixels, merge, 32767 UTF-16 units OK")
 calc([sample, *display], "pdf")
-for path in [sample, *display]:
+text = subprocess.check_output(["pdftotext", READ / "synthetic.pdf", "-"], timeout=15).decode()
+assert "00123" in text and "12345678901234567890" in text
+for path in display:
     pdf = READ / (path.stem+".pdf")
-    text = subprocess.check_output(["pdftotext", "-layout", pdf, "-"], timeout=15).decode()
-    if path == sample:
-        assert "00123" in text and "12345678901234567890" in text
-    else:
-        pages = text.rstrip("\f").split("\f")
-        assert len(pages) == len(texts)
-        for expected, page in zip(texts, pages):
-            actual = "".join(page.split())
-            assert actual.count("NEXT") == 1 and actual.replace("NEXT", "") == expected, (pdf, expected, page)
-print(f"Calc PDF: sample, {2*len(texts)} body/header pages with exact text and NEXT")
+    pages = pdf_pages(pdf)
+    assert len(pages) == len(texts)
+    for expected, page in zip(texts, pages):
+        actual = page_text(page)
+        assert actual == expected, (pdf, expected, actual)
+    # A clipped header can still contain the entire PDF text. Changing a
+    # single equal-width letter must also change the rendered pixels.
+    for tail in visible:
+        a = render(pdf, texts.index(tail[:-3]+"END")+1, 144)
+        b = render(pdf, texts.index(tail)+1, 144)
+        assert ImageChops.difference(a,b).getbbox(), (pdf,tail)
+print(f"Calc PDF: sample, {2*len(texts)} exact body/header pages with NEXT, 12 visible END/EHD pairs")
+
+panel = make_image(96, 96, color="red")
+labels = ["FAKE-"+g*n+"-END" for g,n in [("↑",880),("✓",880),("→",880),("↑",60)]]
+mixed = convert("panels", "".join("<table><tr><td>"+label+tag(panel)+"<td>NEXT</table>"
+                                 for label in labels), [4,4,4,1,0,0,0,0,0,0])
+assert check_biff(mixed, 4, 4, 1).count(panel) == 1
+calc([mixed], "xlsx")
+calc([mixed], "pdf")
+pdf = READ / "panels.pdf"
+pages = pdf_pages(pdf)
+assert len(pages) == len(labels)
+with ZipFile(READ / "panels.xlsx") as z:
+    for i,(label,page) in enumerate(zip(labels,pages),1):
+        assert grid(z,i)[1] == {"A1":label, "B1":"NEXT"}
+        (_, img, w, h, x, y), = drawings(z,i)
+        assert img.size == (96,96) and max(abs(w-96),abs(h-96)) <= 1
+        assert page_text(page) == label
+        bottom = max(float(t.get("yMax")) for t in page.findall(".//{*}word") if t.text!="NEXT") * 96/72
+        red, _, blue = render(pdf,i,96).split()
+        mask = ImageChops.subtract(red,blue).point(lambda v: 255 if v>40 else 0)
+        x1,y1,x2,y2 = mask.getbbox()
+        assert y1>bottom and (x2-x1,y2-y1)==(96,96) and mask.histogram()[255]==96*96, (label[5],bottom,mask.getbbox())
+print("Calc mixed text and images: 4/4 full 96x96 panels below complete text, one original BLIP")
 
 # Mixed progressive/sequential streams with several subsampling factors,
 # component modes and quantization tables. The original JPEG bytes must survive.
@@ -296,6 +359,11 @@ for group in merges:
             sources.append((row, ph))
     html += "</table>"
     merged_sources.append(sources)
+for ph in (1020, 1022, 1024):
+    html += "<table><tr><td>"+tag(make_image(8,16))
+    html += '<tr><td rowspan="3">'+tag(make_image(8,ph))+"<td>"+tag(make_image(8,502))
+    html += ("<tr><td>"+tag(make_image(8,503)))*2+"</table>"
+    merged_sources.append([(0,16),(1,ph),(1,502),(2,503),(3,503)])
 anchors = convert("anchors", html)
 idx = -1
 tiny_index = len(width_cases)+len(heights)

@@ -51,23 +51,34 @@ func exifDate(d []byte) bool {
 // TIFF tag numbers are local to an IFD. The pointer tag identifies the
 // subdirectory, with zero denoting the main image and its thumbnails.
 func exifFieldOK(parent, tag uint16, typ, count int, value []byte, order binary.ByteOrder) bool {
+	dimension := func() bool {
+		return count == 1 && (typ == 3 && order.Uint16(value) != 0 || typ == 4 && order.Uint32(value) != 0)
+	}
 	switch parent {
 	case 0:
 		switch tag {
 		case 0x0100, 0x0101: // ImageWidth, ImageLength
-			return count == 1 && (typ == 3 && order.Uint16(value) != 0 || typ == 4 && order.Uint32(value) != 0)
+			return dimension()
+		case 0x0103, 0x0106, 0x0115: // Compression, PhotometricInterpretation, SamplesPerPixel
+			return typ == 3 && count == 1
 		case 0x011a, 0x011b: // XResolution, YResolution
 			return typ == 5 && count == 1 && order.Uint32(value[4:]) != 0
 		case 0x0128: // ResolutionUnit: none, inch, centimeter
 			return typ == 3 && count == 1 && order.Uint16(value) >= 1 && order.Uint16(value) <= 3
 		}
 	case 0x8769: // Exif
-		if tag == 0xa001 { // ColorSpace
+		switch tag {
+		case 0xa001: // ColorSpace
 			return typ == 3 && count == 1
+		case 0xa002, 0xa003: // PixelXDimension, PixelYDimension
+			return dimension()
 		}
 	case 0x8825: // GPS
-		if tag == 0 { // GPSVersionID
+		switch tag {
+		case 0: // GPSVersionID
 			return typ == 1 && count == 4
+		case 1: // GPSLatitudeRef, including the ASCII terminator
+			return typ == 2 && count == 2 && (value[0] == 'N' || value[0] == 'S') && value[1] == 0
 		}
 	}
 	return true

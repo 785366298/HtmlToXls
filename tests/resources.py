@@ -6,7 +6,7 @@ from struct import pack, pack_into
 from PIL import Image, ImageDraw
 
 ROOT = Path("cmd/desktop")
-VERSION = "2.0.3.0"
+VERSION = "2.0.4.0"
 
 
 def pad(data):

@@ -7,7 +7,7 @@ import (
 )
 
 func TestWideGlyphs(t *testing.T) {
-	for _, r := range "‱Ⅷ⇔⟺⑳Æ※↔↦↹⇌№☑☐☏▣☂℃℉✓✔✖✿℅™←→" {
+	for _, r := range "‱Ⅷ⇔⟺⑳Æ※↔↦↹⇌№☑☐☏▣☂℃℉✓✔✖✿℅™←→⤔⏩⬅⬆⬇⭤⬜⬛⊕∈⊆⊗≔⌘∏∠≪≫ЖШЩЮЫМæœ" {
 		text := "FAKE-" + strings.Repeat(string(r), 30) + "-END"
 		b := parsed(t, tableOf(text+"<td>NEXT"))
 		if err := b.Write(&faultWriter{1 << 20}); err != nil {
@@ -22,42 +22,70 @@ func TestWideGlyphs(t *testing.T) {
 	}
 }
 
+func TestMixedSymbolImages(t *testing.T) {
+	for _, glyph := range []string{"↑", "✓", "→", "ℹ", "☆", "⬅", "→↑✓⬅"} {
+		for _, n := range []int{60, 600, 850, 880, 900} {
+			txt := "FAKE-" + strings.Repeat(glyph, n/len([]rune(glyph))) + "-END"
+			c := Cell{Text: txt, pixels: textPixels(txt), Across: 1, Down: 1,
+				images: []picture{{media: &media{w: 96, h: 96}}}}
+			s := Sheet{Columns: 1, count: 1, Rows: [][]Cell{{c}}}
+			s.layout()
+			a := s.pictures[0].anchor
+			h := float64(s.heights[0])
+			top, bottom := float64(a[3])*h/256, float64(a[7])*h/256
+			w := float64((a[5]-a[1])*colTwips(s.widths[0])) / (15 * 1024)
+			if !s.Rows[0][0].wrap || h > 511 || top < 40 || bottom > h-3 ||
+				math.Abs(w-96) > 1 || math.Abs(bottom-top-96) > 1 {
+				t.Errorf("%s x %d: row %.0f, image width %.2f, y %.2f..%.2f", glyph, n, h, w, top, bottom)
+			}
+		}
+	}
+}
+
 func TestMergedImageHeights(t *testing.T) {
 	cell := func(col, down, h int) Cell {
 		return Cell{Col: col, Across: 1, Down: down, images: []picture{{media: &media{w: 8, h: h}}}}
 	}
-	// The first height is the merged picture, then one per adjacent row.
-	// Zero denotes an empty row. In the 532 case only the middle row
-	// can grow, both outer rows already need all 511 px.
-	for _, group := range [][]int{
-		{805, 441, 437}, {751, 441, 437}, {831, 440, 438},
-		{831, 440, 434}, {501, 440, 438}, {683, 440, 439},
-		{532, 503, 0, 503}, {805, 441, 437, 0, 0}, {1250, 441, 437, 439},
-	} {
-		s := Sheet{Columns: 2, count: 1, Rows: make([][]Cell, len(group)-1)}
-		s.Rows[0] = []Cell{cell(0, len(s.Rows), group[0])}
-		source := []int{0}
-		for r, h := range group[1:] {
-			if h != 0 {
-				s.Rows[r] = append(s.Rows[r], cell(1, 1, h))
-				source = append(source, r)
-				s.count++
-			}
+	check := func(lead, merged int, neighbors ...int) {
+		t.Helper()
+		var s Sheet
+		s.Columns = 2
+		var source []int
+		if lead > 0 {
+			s.Rows = append(s.Rows, []Cell{cell(0, 1, lead)})
+			source = append(source, 0)
 		}
+		mergeIndex := len(source)
+		source = append(source, len(s.Rows))
+		for i, h := range neighbors {
+			var row []Cell
+			if i == 0 {
+				row = append(row, cell(0, len(neighbors), merged))
+			}
+			if h > 0 {
+				row = append(row, cell(1, 1, h))
+				source = append(source, len(s.Rows))
+			}
+			s.Rows = append(s.Rows, row)
+		}
+		s.count = len(source)
 		s.layout()
 		if len(s.pictures) != s.count {
-			t.Fatal(group, s.heights, len(s.pictures))
+			t.Fatal(merged, s.heights, len(s.pictures))
 		}
 		base := make([]int, len(s.Rows)+1)
 		for i, h := range s.heights {
-			if h < group[i+1]+8 || h > 511 {
-				t.Fatal(group, s.heights)
+			if h < 24 || h > 511 {
+				t.Fatal(merged, s.heights)
 			}
 			base[i+1] = base[i] + h
 		}
 		for i, p := range s.pictures {
 			a := p.anchor
 			origin := base[source[i]]
+			if i != mergeIndex && s.heights[source[i]] < p.h+8 {
+				t.Fatal("image exceeds row", p.h, s.heights)
+			}
 			for _, calc := range []bool{false, true} {
 				coord := func(row, tick int) float64 {
 					y := base[row]*256 + s.heights[row]*tick
@@ -70,9 +98,25 @@ func TestMergedImageHeights(t *testing.T) {
 				top, bottom := coord(a[2], a[3]), coord(a[6], a[7])
 				h := float64(p.h)
 				if math.Abs(top-4) > 1 || math.Abs(bottom-4-h) > 1 || math.Abs(bottom-top-h) > 1 {
-					t.Errorf("%v image %d Calc=%t rows %v: %.6f..%.6f", group, i, calc, s.heights, top, bottom)
+					t.Errorf("%v image %d Calc=%t rows %v: %.6f..%.6f", merged, i, calc, s.heights, top, bottom)
 				}
 			}
+		}
+	}
+	// Zero denotes an empty neighbor. In the 532 case only the middle
+	// row can grow, both outer rows already need all 511 px.
+	for _, group := range [][]int{
+		{805, 441, 437}, {751, 441, 437}, {831, 440, 438},
+		{831, 440, 434}, {501, 440, 438}, {683, 440, 439},
+		{532, 503, 0, 503}, {805, 441, 437, 0, 0}, {1250, 441, 437, 439},
+	} {
+		check(0, group[0], group[1:]...)
+	}
+	// Leading padding can change the merge origin even when the
+	// third row's absolute position remains the same.
+	for _, lead := range []int{0, 16} {
+		for _, h := range []int{1020, 1022, 1024} {
+			check(lead, h, 502, 503, 503)
 		}
 	}
 }

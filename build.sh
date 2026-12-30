@@ -9,10 +9,10 @@ export CGO_ENABLED=0 GOOS=linux GOARCH=amd64
 export PYTHONUTF8=1 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 unset PYTHONOPTIMIZE
 [[ -x tools/go/bin/go ]] || { echo "缺少 tools/go/bin/go" >&2; exit 1; }
-for tool in go python3 gcc libreoffice pdftotext objdump sha256sum; do
+for tool in go python3 gcc libreoffice pdftotext pdftoppm objdump sha256sum; do
     command -v "$tool" >/dev/null || { echo "缺少 $tool" >&2; exit 1; }
 done
-release=v2.0.3
+release=v2.0.4
 for doc in README.md TASK.md; do
     grep -Fq "# HtmlToXls $release" "$doc" && grep -Fq "${release#v}.0" "$doc" || {
         echo "$doc 的产品版本或数字版本不一致" >&2; exit 1
