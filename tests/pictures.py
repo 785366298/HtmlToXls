@@ -9,7 +9,7 @@ import zlib
 from zipfile import ZipFile
 
 from PIL import Image, ImageDraw
-from verify import workbook, records, u16, u32, NS
+from verify import workbook, records, u16, u32, column, NS
 
 
 def picture(fmt, size, color, **opts):
@@ -204,6 +204,39 @@ def check_vertical(path, expected, rows):
           *(round(max(e),4) for e in zip(*errors)),"px")
 
 
+def wide_pictures(create):
+    # L8. Keep the original pixel targets independent of the grid model.
+    # The 74/80 pair exposes an extra end division on Calc import.
+    for name,cols,cases in (("wide-merges",[8]*256,[(n,59*n-10) for n in (2,10,20,50,256)]),
+                            ("unequal-ends",[74,80],[(2,1082),(2,721)])):
+        grid,merges,expected=[],[],[]
+        html="<table>"
+        if name=="unequal-ends":
+            grid.append(["x"*71,"x"*77])
+            html+="<tr><td>"+"<td>".join(grid[0])
+        for n,w in cases:
+            r=len(grid)
+            raw=picture("PNG",(w,24),"orange")
+            html+=f"<tr><td colspan={n}>"+img(raw)
+            grid.append([""]*n)
+            merges.append(f"A{r+1}:{column(n)}{r+1}")
+            expected.append((0,r,4,4,w,24,raw))
+        path=create(name,html+"</table>",[("Table1",grid,merges)],
+                    f"{len(cases)} 张图片已嵌入（{len(cases)} 份媒体），0 张图片未嵌入")
+        recs,shapes=native_shapes(path)
+        assert [u16(v,4)/256 for k,v in recs if k==0x7d]==cols
+        widths=[(v*111-1)/15 for v in cols]
+        errors=[]
+        for (_,a),(n,w) in zip(shapes,cases,strict=True):
+            assert a[1]==0 and a[5]==n-1 and max(a[2],a[6])<1024
+            left=widths[0]*a[2]/1024
+            right=sum(widths[:n-1])+widths[n-1]*a[6]/1024
+            errors.append(max(abs(left-4),abs(right-4-w),abs(right-left-w)))
+        assert max(errors)<=1,errors
+        print(f"PASS XLS {name}，左右端点及图宽最大误差 {max(errors):.3f} px")
+        yield path,expected
+
+
 def drawing_group(g):
     ix=next(i for i,(k,v) in enumerate(g) if k==0xeb)
     parts=[g[ix][1]]
@@ -283,7 +316,7 @@ def check_export(path, expected, media):
             widths={}
             for col in page.iter(NS+"col"):
                 for j in range(int(col.get("min"))-1,int(col.get("max"))):
-                    widths[j]=round(float(col.get("width")))*7.4
+                    widths[j]=(round(float(col.get("width")))*111-1)/15
             heights={int(row.get("r"))-1:float(row.get("ht"))*4/3 for row in page.iter(NS+"row")}
             for a,(c,r,x,y,w,h,raw) in zip(shapes,items):
                 assert a.tag.endswith("}twoCellAnchor") and a.get("editAs")=="oneCell"
@@ -303,7 +336,11 @@ def check_export(path, expected, media):
                 got=(x1,y1,x2,y2,x2-x1,y2-y1)
                 want=(x,y,x+w,y+h,w,h)
                 error=max(abs(v-t) for v,t in zip(got,want))
-                assert error<=1,(path.name,i,got,want)
+                # Direct shape extents do not rely on a column width estimate.
+                ext=a.find(".//{*}xfrm/{*}ext")
+                actual=int(ext.get("cx"))/9525
+                error=max(error,abs(actual-w))
+                assert error<=1,(path.name,i,got,want,actual)
                 errors.append(error)
         assert len(seen)==media
     print(f"PASS Calc {path.stem}，{len(expected)} 表 {len(errors)} 图 {media} 媒体，内部引用、像素、锚点与尺寸，最大误差 {max(errors):.3f} px")
@@ -424,8 +461,10 @@ def jpeg_scans(create):
 
 
 def codec_boundaries(create):
-    from image_cases import jpeg_boundaries, palette_boundaries
+    from image_cases import jpeg_boundaries, jpeg_tables, palette_boundaries, png_chunks
     for name,kind,fixtures in (("jpeg-blocks","jpeg",jpeg_boundaries),
+                                ("jpeg-tables","jpeg",jpeg_tables),
+                                ("png-chunks","png",png_chunks),
                                 ("png-indices","png",palette_boundaries)):
         good,bad=fixtures()
         for raw in good:
@@ -471,6 +510,7 @@ def images(expected, example, run, sample):
     c1,mapped=numeric_references(create,png)
     tall,positions=tall_pictures(create)
     high,edges=high_edges(create)
+    merged=list(wide_pictures(create))
     scans,originals=jpeg_scans(create)
     codec_boundaries(create)
     jpeg_matrix(example,run)
@@ -523,6 +563,8 @@ def images(expected, example, run, sample):
         print("PASS 未加引号的 alt 和 src 末尾斜杠、占位、外部计数及 XLS 和 Calc 对象说明")
         check_export(tall,[positions],18)
         check_export(high,[edges],8)
+        for path,items in merged:
+            check_export(path,[items],len(items))
         check_export(scans,[[(0,0,4,28,20,24,originals[0]),(0,1,4,28,20,24,originals[1]),
                             (0,2,4,28,33,27,originals[2])]],3)
         check_export(pictures,[[(1,1,4,4,24,16,png),(1,1,32,4,20,24,jpg),(2,1,4,4,32,20,gif),

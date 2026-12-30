@@ -7,13 +7,21 @@ typedef struct {
     bool closing, self_closing;
 } Tag;
 typedef struct {
+    Slice name;
+    bool svg_children;
+} Element;
+typedef struct {
     Book book;
     Sheet *sheet;
     Text title, heading;
     Text *outside;
-    Slice *elements;
-    size_t depth, capacity, svg_depth;
+    Element *elements;
+    size_t depth, capacity;
 } Parser;
+
+static bool in_svg(const Parser *p) {
+    return p->depth && p->elements[p->depth-1].svg_children;
+}
 
 static bool fail(Book *b, const char *message) {
     b->result->error = message;
@@ -311,16 +319,21 @@ static unsigned text_units(const Book *b, const Sheet *s, const Cell *c) {
 static unsigned minimum(unsigned a, unsigned b) { return a<b ? a : b; }
 static unsigned maximum(unsigned a, unsigned b) { return a>b ? a : b; }
 
-/* Arial 10 on Calc at 96 dpi uses 111 twips per digit. Use the final grid
-   for both endpoints, including when an anchor spans several merged cells. */
-static unsigned col_pixels(const Sheet *s, unsigned col) {
-    return (111*s->widths[col]+7)/15;
+/* Calc's XLS import for our Arial 10 integer COLINFO widths. At 96 dpi
+   there are 15 twips per pixel. Never round individual columns to pixels. */
+enum { DIGIT_TWIPS=111, PIXEL_TWIPS=15 };
+static unsigned col_twips(const Sheet *s, unsigned col) {
+    return DIGIT_TWIPS*s->widths[col]-1;
 }
-static void horizontal_edge(const Sheet *s, const Cell *c, unsigned x, uint16_t *a) {
-    unsigned col=c->col;
-    while (col<c->right && x>=col_pixels(s,col)) x-=col_pixels(s,col++);
-    unsigned w=col_pixels(s,col);
-    a[0]=(uint16_t)col; a[1]=(uint16_t)minimum(1023,(x*1024+w/2)/w);
+static void horizontal_edge(const Sheet *s, const Cell *c, unsigned x, bool right, uint16_t *a) {
+    unsigned col=c->col, offset=x*PIXEL_TWIPS;
+    while (col<c->right && offset>=col_twips(s,col)) offset-=col_twips(s,col++);
+    /* Calc includes the final horizontal division on import. Put the
+       target between the native and inclusive edges. The largest possible
+       combined error is 1.5 divisions at width 80 (less than 0.87 px). */
+    unsigned w=col_twips(s,col), dx=(offset*1024+(right ? 0 : w/2))/w;
+    if (dx==1024 && col<c->right) { ++col; dx=0; }
+    a[0]=(uint16_t)col; a[1]=(uint16_t)minimum(1023,dx);
 }
 
 /* Return signed rounding error in 1/256 px. For integer pixel targets
@@ -405,9 +418,8 @@ static unsigned pack(const Book *b, Sheet *s, Cell *c, unsigned width_px,
         if (x+w+4>width_px) { x=4; y+=line+4; line=0; }
         if (place) {
             uint16_t *a=im->anchor;
-            horizontal_edge(s,c,x,a+1);
-            horizontal_edge(s,c,x+w,a+5);
-            if (a[1]==a[5] && a[2]>=a[6]) ++a[6];
+            horizontal_edge(s,c,x,false,a+1);
+            horizontal_edge(s,c,x+w,true,a+5);
             a[3]=c->row; /* starting row until fit_anchors places the edges */
             im->y=y;
             im->height=h;
@@ -440,7 +452,10 @@ static bool layout_sheet(Book *b, Sheet *s) {
         unsigned want=text_units(b,s,c)+3, pixels=4, have=0;
         for (unsigned k=0;k<c->image_count;++k)
             pixels+=b->media[s->images[c->first_image+k].media].width+4;
-        want=maximum(want,(pixels*15+110)/111);
+        /* Invert the rounded total width used by pack, including one
+           twip per column lost on import. */
+        unsigned columns=c->right-c->col+1;
+        want=maximum(want,(pixels*PIXEL_TWIPS+columns-PIXEL_TWIPS/2+DIGIT_TWIPS-1)/DIGIT_TWIPS);
         for (unsigned j=c->col;j<=c->right;++j) have+=s->widths[j];
         while (want>have) {
             unsigned before=have;
@@ -458,9 +473,9 @@ static bool layout_sheet(Book *b, Sheet *s) {
     for (unsigned pass=SIZE_TEXT;pass<=PLACE_IMAGES;++pass) for (size_t i=0;i<s->count;++i) {
         Cell *c=&s->cells[i];
         if ((pass==SIZE_TEXT) != (c->image_count==0)) continue;
-        unsigned chars=0, pixels=0, text=text_units(b,s,c);
+        unsigned chars=0, twips=0, text=text_units(b,s,c);
         for (unsigned j=c->col;j<=c->right;++j) {
-            chars+=s->widths[j]; pixels+=col_pixels(s,j);
+            chars+=s->widths[j]; twips+=col_twips(s,j);
         }
         unsigned lines=(text+chars-4)/(chars-3);
         c->wrap=lines>1;
@@ -468,6 +483,7 @@ static bool layout_sheet(Book *b, Sheet *s) {
         unsigned rows=c->bottom-c->row+1, limit=rows*max_row;
         unsigned want=minimum(limit,lines*((s->bold && !c->row)?32:24));
         if (c->image_count) {
+            unsigned pixels=(twips+PIXEL_TWIPS/2)/PIXEL_TWIPS;
             unsigned top=minimum(want,limit-80), cap=limit-top-8;
             while ((want=pack(b,s,c,pixels,top,cap,false))>limit) cap/=2;
             if (pass==PLACE_IMAGES) pack(b,s,c,pixels,top,cap,true);
@@ -547,16 +563,18 @@ static bool start_table(Parser *p) {
 
 static bool span(Slice a, uint32_t *out, uint32_t limit) {
     if (!a.start) { *out = 1; return true; }
-    while (a.start < a.end && ascii_space(*a.start)) ++a.start;
-    while (a.start < a.end && ascii_space(a.end[-1])) --a.end;
-    if (a.start == a.end) return false;
+    bool digits=false, trailing=false;
     uint32_t n = 0;
     while (a.start < a.end) {
-        unsigned c = *a.start++;
-        if (c < '0' || c > '9') return false;
+        uint32_t c = *a.start++;
+        if (c=='&') c=entity(&a.start,a.end);
+        if (ascii_space(c)) { trailing=digits; continue; }
+        if (trailing || c < '0' || c > '9') return false;
+        digits=true;
         n = n*10+c-'0';
         if (n > limit) return false;
     }
+    if (!digits) return false;
     *out = n;
     return true;
 }
@@ -751,11 +769,50 @@ static bool read_tag(const Byte **position, const Byte *end, Tag *tag) {
     }
 }
 
-static bool raw_element(const Byte **position, const Byte *end, Slice name, Slice *body) {
+static bool comment(Book *b, const Byte **position, const Byte *end) {
+    const Byte *body=*position+4;
+    if ((body<end && *body=='>') || (end-body>=2 && body[0]=='-' && body[1]=='>'))
+        return fail(b,"HTML 注释开头有误");
+    for (const Byte *q=body;end-q>=3;++q) {
+        if (q[0]!='-' || q[1]!='-') continue;
+        /* Check the terminator before looking back for a nested opener.
+           The final two dashes are not part of a body ending in "<!". */
+        if (q[2]=='>') {
+            *position=q+3;
+            return true;
+        }
+        if ((end-q>=4 && q[2]=='!' && q[3]=='>') ||
+            (q-body>=2 && q[-2]=='<' && q[-1]=='!'))
+            return fail(b,"HTML 注释结束有误或含嵌套注释");
+    }
+    return fail(b,"HTML 注释未闭合");
+}
+
+static bool skip_cdata(Book *b, const Byte **position, const Byte *end) {
+    const Byte *q=*position+9;
+    while (end-q>=3 && !(q[0]==']' && q[1]==']' && q[2]=='>')) ++q;
+    if (end-q<3) return fail(b,"CDATA 未闭合");
+    *position=q+3;
+    return true;
+}
+
+static bool raw_element(Book *b, const Byte **position, const Byte *end,
+                        Slice name, bool svg, Slice *body) {
     const Byte *p = *position;
     size_t n = (size_t)(name.end-name.start);
-    while ((size_t)(end-p) >= n+3) {
-        if (p[0] == '<' && p[1] == '/') {
+    while (p<end) {
+        if (*p!='<') { ++p; continue; }
+        /* In SVG only, a matching close inside one of these regions is
+           literal. Consume the whole region before searching again. */
+        if (svg && end-p>=9 && !memcmp(p,"<![CDATA[",9)) {
+            if (!skip_cdata(b,&p,end)) return false;
+            continue;
+        }
+        if (svg && end-p>=4 && !memcmp(p,"<!--",4)) {
+            if (!comment(b,&p,end)) return false;
+            continue;
+        }
+        if ((size_t)(end-p)>=n+3 && p[1]=='/') {
             size_t i=0;
             while (i<n && lower(p[i+2]) == lower(name.start[i])) ++i;
             const Byte *q = p+2+n;
@@ -772,11 +829,11 @@ static bool raw_element(const Byte **position, const Byte *end, Slice name, Slic
             /* A close tag for a raw element is a hard boundary.  Do not
                search past </script attr> or </style/>, which would swallow
                subsequent table text. */
-            if (i == n) return false;
+            if (i == n) break;
         }
         ++p;
     }
-    return false;
+    return fail(b,"script、style 或文本标签未闭合或结束标签有误");
 }
 
 static Text *target(Parser *p) {
@@ -830,49 +887,30 @@ static bool element(Parser *p, const Tag *tag, bool structural) {
     size_t base=p->sheet ? p->sheet->element_base : 0;
     bool boundary=structural && (tag->closing || !is(tag,"table"));
     while (p->depth>base) {
-        Slice top=p->elements[p->depth-1];
+        Slice top=p->elements[p->depth-1].name;
         if (tag->closing && same_name(top,tag->name)) {
             --p->depth;
-            if (is(tag,"svg")) --p->svg_depth;
             return true;
         }
-        if (p->svg_depth || !optional_end(top,tag,boundary)) break;
+        if (in_svg(p) || !optional_end(top,tag,boundary)) break;
         --p->depth;
     }
     if (structural) {
         if (tag->self_closing) return fail(b,"表格标签不能自闭合");
-        if (p->svg_depth || (boundary && p->depth!=base))
+        if (in_svg(p) || (boundary && p->depth!=base))
             return fail(b,"表格边界前有未闭合的标签");
         return true;
     }
     if (tag->closing) return fail(b,"结束标签错配或缺少开始标签");
     if (tag->self_closing || named(tag->name,
         "area base br col embed hr img input link meta param source track wbr")) return true;
-    Slice *stack=reserve(p->elements,&p->capacity,p->depth+1,sizeof(*stack));
+    Element *stack=reserve(p->elements,&p->capacity,p->depth+1,sizeof(*stack));
     if (!stack) return fail(b,MEMORY_ERROR);
     p->elements=stack;
-    stack[p->depth++]=tag->name;
-    if (is(tag,"svg")) ++p->svg_depth;
+    /* foreignObject hosts HTML. A nested svg switches back until popped. */
+    bool svg=is(tag,"svg") || (in_svg(p) && !is(tag,"foreignobject"));
+    stack[p->depth++]=(Element){tag->name,svg};
     return true;
-}
-
-static bool comment(Book *b, const Byte **position, const Byte *end) {
-    const Byte *body=*position+4;
-    if ((body<end && *body=='>') || (end-body>=2 && body[0]=='-' && body[1]=='>'))
-        return fail(b,"HTML 注释开头有误");
-    for (const Byte *q=body;end-q>=3;++q) {
-        if (q[0]!='-' || q[1]!='-') continue;
-        /* Check the terminator before looking back for a nested opener.
-           The final two dashes are not part of a body ending in "<!". */
-        if (q[2]=='>') {
-            *position=q+3;
-            return true;
-        }
-        if ((end-q>=4 && q[2]=='!' && q[3]=='>') ||
-            (q-body>=2 && q[-2]=='<' && q[-1]=='!'))
-            return fail(b,"HTML 注释结束有误或含嵌套注释");
-    }
-    return fail(b,"HTML 注释未闭合");
 }
 
 static bool parse(Parser *p, const Byte *cur, const Byte *end) {
@@ -886,15 +924,13 @@ static bool parse(Parser *p, const Byte *cur, const Byte *end) {
             continue;
         }
         if (end-cur >= 9 && !memcmp(cur,"<![CDATA[",9)) {
-            const Byte *body = cur+9, *q = body;
-            while (end-q >= 3 && !(q[0] == ']' && q[1] == ']' && q[2] == '>')) ++q;
-            if (end-q < 3) return fail(b,"CDATA 未闭合");
+            const Byte *body = cur+9;
+            if (!skip_cdata(b,&cur,end)) return false;
             Text *t = target(p);
-            if (!p->svg_depth || !p->sheet || !p->sheet->in_cell)
+            if (!in_svg(p) || !p->sheet || !p->sheet->in_cell)
                 return fail(b,"仅支持 SVG 单元格中的 CDATA 声明");
-            while (body < q)
-                if (!append(b,t,utf8(&body,q),true)) return false;
-            cur = q+3;
+            while (body < cur-3)
+                if (!append(b,t,utf8(&body,cur-3),true)) return false;
             continue;
         }
         if (!p->sheet && !b->result->sheets && end-cur >= 15 &&
@@ -925,14 +961,16 @@ static bool parse(Parser *p, const Byte *cur, const Byte *end) {
         if (!read_tag(&cur,end,&tag)) return fail(b,"HTML 标签或属性引号有误");
         if (tag.closing && tag.self_closing)
             return fail(b,"结束标签不能自闭合");
-        if (p->svg_depth && tag.self_closing && named(tag.name,"script style")) continue;
+        bool script_or_style=named(tag.name,"script style");
+        bool svg_raw=script_or_style && in_svg(p);
+        if (svg_raw && tag.self_closing) continue;
         /* An SVG title is ordinary element content, including CDATA. Only
            a document title can supply the fallback sheet name. */
-        if (!tag.closing && (is(&tag,"script") || is(&tag,"style") || is(&tag,"textarea") ||
-                            (is(&tag,"title") && !p->sheet && !p->svg_depth))) {
+        if (!tag.closing && (script_or_style || is(&tag,"textarea") ||
+                            (is(&tag,"title") && !p->sheet && !in_svg(p)))) {
             Slice body;
-            if (tag.self_closing || !raw_element(&cur,end,tag.name,&body))
-                return fail(b,"script、style 或文本标签未闭合或结束标签有误");
+            if (tag.self_closing) return fail(b,"script、style 或文本标签不能自闭合");
+            if (!raw_element(b,&cur,end,tag.name,svg_raw,&body)) return false;
             if (is(&tag,"title") && !p->sheet && !p->title.len &&
                 !content(b,&p->title,body,false)) return false;
             if (is(&tag,"textarea") && target(p) && !content(b,target(p),body,cell)) return false;
@@ -954,7 +992,7 @@ static bool parse(Parser *p, const Byte *cur, const Byte *end) {
     }
     if (p->sheet) return fail(b,"表格未闭合，缺少 </table>");
     while (p->depth)
-        if (!optional_end(p->elements[--p->depth],NULL,false))
+        if (!optional_end(p->elements[--p->depth].name,NULL,false))
             return fail(b,"HTML 标签未闭合");
     if (!b->result->sheets) return fail(b,"未找到 HTML 表格（table）");
     return true;

@@ -1,10 +1,62 @@
-"""Deterministic JPEG scan and indexed PNG fixtures with known sample values."""
+"""Deterministic JPEG and PNG fixtures with known sample values."""
 import io
 import random
+import re
 import struct
 import zlib
 
 from PIL import Image
+
+
+def segment(marker, data):
+    return bytes([255,marker])+struct.pack(">H",2+len(data))+data
+
+
+def jpeg_tables():
+    # M6. Change DHT and SOS together, preserving every code and entropy byte.
+    buf=io.BytesIO()
+    Image.new("L",(8,8),127).save(buf,"JPEG",quality=85)
+    base=buf.getvalue()
+    dq=base.index(b"\xff\xdb")
+    frame=base.index(b"\xff\xc0")
+    dc=base.index(b"\xff\xc4")
+    ac=base.index(b"\xff\xc4",dc+2)
+    sos=base.index(b"\xff\xda")
+    assert dq+69==frame and base[dq+4]==base[dc+4]==base[sos+6]==0 and base[ac+4]==16
+    wide=segment(0xdb,b"\x10"+struct.pack(">64H",*base[dq+5:frame]))
+    good,bad=[],[]
+    for mode in (0xc0,0xc1):
+        raw=bytearray(base)
+        raw[frame+1]=mode
+        for d,a in ((0,0),(1,1),(2,0),(0,3),(3,2)):
+            pic=raw.copy()
+            pic[dc+4],pic[ac+4],pic[sos+6]=d,16+a,16*d+a
+            (good if mode==0xc1 or max(d,a)<=1 else bad).append(bytes(pic))
+        # Undefined table, wide DQT before SOF, and redefinition before SOS.
+        raw=bytes(raw)
+        bad.extend([raw[:sos+6]+b"\x20"+raw[sos+7:],raw[:dq]+wide+raw[frame:],
+                    raw[:sos]+wide+raw[sos:]])
+        good.append(raw[:dq]+wide+raw[dq:])  # replaced with 8-bit before use
+        extra=segment(0xc4,b"\x02"+raw[dc+5:ac])
+        (bad if mode==0xc0 else good).append(raw[:frame]+extra+raw[frame:])
+    # The baseline Huffman restriction does not apply to quantization IDs.
+    pic=bytearray(base)
+    pic[dq+4]=pic[frame+12]=3
+    good.append(bytes(pic))
+    # SOF2 can use DC 2 and AC 3. DC refinement has no Huffman selector.
+    buf=io.BytesIO()
+    Image.new("L",(8,8),127).save(buf,"JPEG",progressive=True,quality=85)
+    pic=bytearray(buf.getvalue())
+    for marker in re.finditer(b"\xff[\xc4\xda]",bytes(pic)):
+        pos=marker.start()
+        if pic[pos+1]==0xc4:
+            pic[pos+4]=0x13 if pic[pos+4] else 2
+        elif pic[pos+7]:
+            pic[pos+6]=3
+        elif not pic[pos+9]>>4:
+            pic[pos+6]=0x20
+    good.append(bytes(pic))
+    return good,bad
 
 
 def jpeg_boundaries():
@@ -12,9 +64,6 @@ def jpeg_boundaries():
         buf=io.BytesIO()
         Image.new("CMYK",(size,size),(127,)*4).save(buf,"JPEG",subsampling=0,progressive=progressive)
         return buf.getvalue()
-
-    def segment(marker, data):
-        return bytes([255,marker])+struct.pack(">H",2+len(data))+data
 
     # Each constant CMYK block uses DC=0 and EOB. Repack the exact number
     # of blocks so even the invalid cases have the correct entropy length.
@@ -59,10 +108,53 @@ def jpeg_boundaries():
     return good,bad
 
 
-def indexed_png(depth, entries, interlace, filt, raster):
-    def chunk(tag, data):
-        return struct.pack(">I",len(data))+tag+data+struct.pack(">I",zlib.crc32(tag+data))
+def chunk(tag, data):
+    return struct.pack(">I",len(data))+tag+data+struct.pack(">I",zlib.crc32(tag+data))
 
+
+def png_chunks():
+    # M10/M11. Keep checksums and raster bytes valid in every negative case.
+    def png(body, color=3, depth=1):
+        header=struct.pack(">IIBBBBB",1,1,depth,color,0,0,0)
+        return b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",header)+body+chunk(b"IEND",b"")
+
+    def idat(data):
+        return chunk(b"IDAT",data)
+
+    def trns(data):
+        return chunk(b"tRNS",data)
+
+    palette=chunk(b"PLTE",b"\xff\0\0")
+    text=chunk(b"tEXt",b"FAKE\0X")
+    packed=zlib.compress(b"\0\0")
+    data,empty,alpha=idat(packed),idat(b""),trns(b"\0")
+    good=[png(palette+text+empty+data),png(palette+alpha+data),
+          png(palette+idat(packed[:1])+empty+idat(packed[1:])+text),
+          png(chunk(b"PLTE",bytes(6))+alpha+data)]
+    bad=[png(palette+empty+text+data),png(palette+data+text+empty),
+         png(palette+idat(packed[:1])+text+idat(packed[1:])),
+         png(palette+trns(b"\0\x80")+data),png(palette+trns(b"")+data),
+         png(palette+alpha+trns(b"\xff")+data),png(palette+data+alpha),
+         png(alpha+palette+data),png(palette+empty+alpha+data)]
+    for color,channels in ((0,1),(2,3),(4,2),(6,4)):
+        for depth in ((1,2,4,8,16) if color==0 else (8,16)):
+            raster=idat(zlib.compress(bytes(1+(depth*channels+7)//8)))
+            if color in (4,6):
+                bad.append(png(trns(bytes(2*(channels-1)))+raster,color,depth))
+                continue
+            valid=struct.pack(">H",(1<<depth)-1)*channels
+            good.append(png(trns(valid)+raster,color,depth))
+            if color==2:
+                good.append(png(palette+trns(valid)+raster,color,depth))
+                bad.append(png(trns(valid)+palette+raster,color,depth))
+            for value in (valid[:-1],valid+b"\0"):
+                bad.append(png(trns(value)+raster,color,depth))
+            if depth<16:
+                bad.append(png(trns(valid[:-2]+struct.pack(">H",1<<depth))+raster,color,depth))
+    return good,bad
+
+
+def indexed_png(depth, entries, interlace, filt, raster):
     height,width=len(raster),len(raster[0])
     ihdr=struct.pack(">IIBBBBB",width,height,depth,3,0,0,interlace)
     palette=b"".join(bytes([i,255-i,0]) for i in range(entries))

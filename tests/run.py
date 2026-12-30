@@ -36,15 +36,20 @@ def example(name, html):
 
 def release_metadata():
     # Source-only build mirrors omit the release notes.
-    for name in ("README.md","TASK.md","progress-v11.md","build.sh"):
+    for name in ("README.md","TASK.md","progress-v11.md","build.sh","main_win32.c",
+                 "tests/winmock.c","scripts/check_pe.py","scripts/resources.py","HtmlToXls.manifest"):
         path=ROOT/name
         if not path.exists() and name.endswith(".md"):
             continue
         text=path.read_text(encoding="utf-8")
-        assert "HtmlToXls v1.1.3" in text,name
-        assert set(re.findall(r"\bv1(?:\.\d+)+\b",text))=={"v1.1.3"},name
-        if name in ("TASK.md","progress-v11.md"):
-            assert set(re.findall(r"\b1\.\d+\.\d+\.\d+\b",text))=={"1.1.3.0"},name
+        if name not in ("scripts/resources.py","HtmlToXls.manifest"):
+            assert "HtmlToXls v1.1.4" in text,name
+            assert set(re.findall(r"\bv1(?:\.\d+)+\b",text))=={"v1.1.4"},name
+        versions=set(re.findall(r"\b1\.\d+\.\d+\.\d+\b",text))
+        if name in ("TASK.md","progress-v11.md","scripts/resources.py","scripts/check_pe.py","HtmlToXls.manifest"):
+            assert versions=={"1.1.4.0"},name
+        else:
+            assert not versions,name
         if name=="progress-v11.md":
             assert "build/checksums.txt" in text and "build/allocations.txt" in text
             assert not re.search(r"\b[a-fA-F0-9]{64}\b|\d+\s*(次|处)\s*(内存)?分配",text)
@@ -124,6 +129,21 @@ def validation():
             bad += [table(f"A<{tag}/>B"), table(f"<svg></svg><{tag} />"),
                     table(f"<svg><{tag} type=FAKE/></svg>"),
                     table(f"<svg><{tag}/></{tag}></svg>")]
+            for opener in ("<![CDATA[","<!--"):
+                bad.append(table(f"A<svg><{tag}>{opener}FAKE</{tag}><title>X</title></svg>B"))
+            bad.append(table(f"<svg><{tag}><!----></{tag} x></{tag}></svg>"))
+            for html in (f"<{tag}/>", f"<div><{tag} />X</div>",
+                         f'<div xmlns="http://www.w3.org/1999/xhtml"><{tag}/></div>',
+                         f"<svg><{tag}/></svg><{tag}/>"):
+                bad.append(table(f"A<svg><foreignObject>{html}</foreignObject></svg>B"))
+        for attr in ("rowspan","colspan"):
+            for value in ("&#x2D;2","&#32;","1&#9;2","&#xD800;","&#0;","&amp;#50;","&#x;","&#49;X"):
+                bad.append(f'<table><tr><td {attr}="{value}">FAKE</table>')
+        bad += ["<table><tr><td colspan=&#48;>A</table>",
+                "<table><tr><td colspan=&#50;57>A</table>",
+                "<table><tr><td rowspan=6553&#55;>A</table>",
+                "<table><tr><td>A<td rowspan=&#50;>B<tr><td colspan=&#x32;>C</table>",
+                "<table><thead><tr><td rowspan=&#50;>A<tbody><tr><td>B</table>"]
         bad += ["<table><caption>A</caption><caption>B</caption></table>",
                 "<table><thead><tr><th rowspan=2>A</thead><tbody><tr><td>B</table>",
                 "<table><tr><td rowspan=2>A<tbody><tr><td>B</table>",
@@ -152,6 +172,10 @@ def validation():
                 assert "未找到" in message
             if isinstance(case,str) and case.startswith("<table><tr><td>A<!--"):
                 assert "注释" in message
+            if isinstance(case,str) and "<![CDATA[FAKE</" in case:
+                assert "CDATA 未闭合" in message
+            if isinstance(case,str) and "<!--FAKE</" in case:
+                assert "注释未闭合" in message
             if isinstance(case, str) and len(case)>32767 and "xxxx" in case:
                 assert "32767" in message
             assert not dst.exists() and not list(t.glob(".html2xls-*"))
@@ -284,6 +308,32 @@ def fixtures():
                                   ["Digit≫s","user@example.≪com","8≫","FAKESECRETEXAMPL≫E000","≫PIN"]],[])])
     add("nested-tags", table("<div>外"+table("内")+"</div>部"),
         [("Table1",[["外部"]],[]), ("Table2",[["内"]],[])])
+    # H8/M7. The same opener in HTML is ordinary script/style text. Check
+    # both context changes, including restoration after a nested SVG.
+    svg_cases=[]
+    for tag in ("script","style"):
+        fake=f"</{tag}>FAKE<{tag}>"
+        for body in (f"<![CDATA[/* {fake} */]]>", f"<!-- {fake} -->",
+                     f"<![CDATA[</{tag}>]]>", f"<!-- </{tag}> -->",
+                     f"<![CDATA[<!--{fake}]]><!-- <![CDATA[{fake} -->"):
+            svg_cases.append(f"A<svg><{tag}>{body}</{tag}><title>X</title></svg>B")
+        svg_cases += [f"A<{tag}><![CDATA[</{tag}>XB", f"A<{tag}><!--</{tag}>XB",
+                      f"A<svg><foreignObject><div><{tag}><!--</{tag}>X</div></foreignObject></svg>B",
+                      f"A<svg><foreignObject><svg><{tag}/></svg>X</foreignObject><{tag}/></svg>B",
+                      f"A<SVG><foreignObject><svg><{tag}><![CDATA[{fake}]]></{tag}>X</svg>"
+                      f"</foreignObject><{tag}/></SVG>B"]
+    add("svg-raw","<table><tr><td>"+"<td>".join(svg_cases)+"</table>",
+        [("Table1",[["AXB"]*len(svg_cases)],[])])
+    add("span-entities","<table><tr><td colspan=&#50;>A<td>B<tr><td>C<td>D</table>"
+        "<table><tr><td rowspan=&#x32;>A<td>B<tr><td>C<td>D</table>"
+        "<table><tr><td rowspan='&#48;' colspan='&#32;&#X0032;&#9;'>A<td>B<tr><td>C</table>"
+        "<table><tr><td rowspan=&#50;57 colspan=2>FAKE<td>B<tr><td>C</table>"
+        "<table><tr><td rowspan=&#50;>A<td colspan='&#x32;'>B<tr><td>C</table>",
+        [("Table1",[["A","","B"],["C","D"]],["A1:B1"]),
+         ("Table2",[["A","B"],["","C","D"]],["A1:A2"]),
+         ("Table3",[["A","","B"],["","","C"]],["A1:B2"]),
+         ("Table4",[["FAKE","","B"],["","","C"]]+[[""]]*255,["A1:B257"]),
+         ("Table5",[["A","B",""],["","C"]],["A1:A2","B1:C1"])])
     add("span-tail", "<table><tr><td rowspan=0>A<td rowspan=3>B</table>"
         "<table><tr><td rowspan=0 colspan=2>A<td rowspan=4>B<tr><td>C</table>"
         "<table><tbody><tr><td rowspan=0 colspan=2>A<td>B<tr><td>C<tbody><tr><td>D</table>"

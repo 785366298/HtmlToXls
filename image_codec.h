@@ -206,24 +206,38 @@ static ImageStatus png_info(Book *b, Media *m) {
     static const Byte channels[]={1,0,3,1,2,0,4};
     size_t packed=0;
     unsigned palette=0;
-    bool ended=false, past_idat=false;
+    enum { BEFORE_IDAT, IN_IDAT, AFTER_IDAT } phase=BEFORE_IDAT;
+    bool ended=false, transparency=false;
     for (size_t at=8;at+12<=n;) {
         size_t len=be32(p+at);
         const Byte *t=p+at+4;
         if (len>n-at-12 || crc32(t,len+4)!=be32(t+4+len)) return BAD;
         if (!memcmp(t,"IDAT",4)) {
-            if (past_idat || (color==3 && !palette)) return BAD;
+            if (phase==AFTER_IDAT || (color==3 && !palette)) return BAD;
+            phase=IN_IDAT; /* Even an empty chunk starts the consecutive run. */
             packed+=len;
         } else {
-            if (packed) past_idat=true;
+            if (phase==IN_IDAT) phase=AFTER_IDAT;
             if (!memcmp(t,"IEND",4)) {
                 ended=!len && at+12==n;
                 break;
             }
             if (!memcmp(t,"PLTE",4)) {
-                if (packed || palette || !len || len%3 || len>768 || color==0 || color==4) return BAD;
+                if (phase!=BEFORE_IDAT || transparency || palette || !len || len%3 ||
+                    len>768 || color==0 || color==4) return BAD;
                 palette=(unsigned)(len/3);
                 if (color==3 && palette>(1u<<depth)) return BAD;
+            } else if (!memcmp(t,"tRNS",4)) {
+                if (phase!=BEFORE_IDAT || transparency || color==4 || color==6) return BAD;
+                transparency=true;
+                if (color==3) {
+                    if (!len || len>palette) return BAD; /* also requires a preceding PLTE */
+                } else {
+                    /* Gray and RGB use a 16-bit field per sample even at low depths. */
+                    if (len!=2u*channels[color]) return BAD;
+                    for (size_t k=0;k<len;k+=2)
+                        if (be16(t+4+k)>=(1u<<depth)) return BAD;
+                }
             } else if (at!=8 && (!(t[0]&32) || !memcmp(t,"acTL",4))) return UNSUPPORTED;
         }
         at+=12+len;
@@ -422,15 +436,18 @@ static ImageStatus jpeg_stream(Book *b, Media *m, Jpeg *j) {
     const Byte *p=m->data;
     size_t n=m->size, at=2;
     if (n<4 || p[0]!=255 || p[1]!=216) return BAD;
-    unsigned components=0, tables=0;
-    bool has_eob_runs=false;
-    Byte ids[4]={0}, quant[4]={0};
+    unsigned components=0, max_huffman_id=0;
+    bool baseline=false, has_eob_runs=false;
+    Byte ids[4]={0}, quant[4]={0}, quant_bytes[4]={0};
     while (at<n) {
         if (p[at]!=255) return BAD;
         while (at<n && p[at]==255) ++at;
         if (at==n) return BAD;
         unsigned tag=p[at++];
         if (tag==217) {
+            /* DHT may precede SOF. Check even never-selected destinations.
+               SOS already requires a defined table for both baseline selectors. */
+            if (baseline && max_huffman_id>1) return BAD;
             if (has_eob_runs && !j->progressive) return BAD;
             for (unsigned i=0;i<components;++i) if (!j->level[i][0]) return BAD;
             return at==n && components ? GOOD : BAD;
@@ -444,7 +461,7 @@ static ImageStatus jpeg_stream(Book *b, Media *m, Jpeg *j) {
            is supported. DHT, JPG and DAC are not frame headers. */
         if (tag>=0xc0 && tag<=0xcf && tag!=0xc4 && tag!=0xc8 && tag!=0xcc) {
             if (tag>0xc2 || components || len<6) return BAD;
-            components=d[5]; j->progressive=tag==0xc2;
+            components=d[5]; baseline=tag==0xc0; j->progressive=tag==0xc2;
             if (!components || components>4 || len!=6+3*components || d[0]!=8) return BAD;
             ImageStatus status=dimensions(b,m,be16(d+3),be16(d+1));
             if (status!=GOOD) return status;
@@ -463,8 +480,8 @@ static ImageStatus jpeg_stream(Book *b, Media *m, Jpeg *j) {
             for (size_t k=0;k<len;) {
                 unsigned t=d[k++];
                 if ((t&15)>3 || t>19) return BAD;
-                tables|=1u<<(t&15);
                 unsigned step=t>=16 ? 2 : 1;
+                quant_bytes[t&15]=(Byte)step;
                 if (len-k<64*step) return BAD;
                 for (unsigned a=0;a<64;++a,k+=step)
                     if (!(step==2 ? be16(d+k) : d[k])) return BAD;
@@ -488,6 +505,7 @@ static ImageStatus jpeg_stream(Book *b, Media *m, Jpeg *j) {
                 unsigned table=d[k++];
                 unsigned type=table>>4, id=table&15;
                 if (type>1 || id>3) return BAD;
+                if (id>max_huffman_id) max_huffman_id=id;
                 const Byte *counts=d+k;
                 unsigned count=0, left=1;
                 for (unsigned i=0;i<16;++i) {
@@ -516,7 +534,10 @@ static ImageStatus jpeg_stream(Book *b, Media *m, Jpeg *j) {
                 unsigned i=0;
                 while (i<components && ids[i]!=d[1+2*k]) ++i;
                 /* A scan can select a subset, in frame order (not numeric ID order). */
-                if (i==components || (k && i<=order[k-1]) || !(tables&(1u<<quant[i]))) return BAD;
+                if (i==components || (k && i<=order[k-1])) return BAD;
+                /* All supported frames have 8-bit samples. Use the latest
+                   DQT definition in force when this component is scanned. */
+                if (quant_bytes[quant[i]]!=1) return BAD;
                 order[k]=i;
                 blocks+=j->h[i]*j->v[i];
             }
