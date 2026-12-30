@@ -383,6 +383,7 @@ static ImageStatus jpeg_stream(Book *b, Media *m, Jpeg *j) {
     size_t n=m->size, at=2;
     if (n<4 || p[0]!=255 || p[1]!=216) return BAD;
     unsigned components=0, tables=0;
+    bool has_eob_runs=false;
     Byte ids[4]={0}, quant[4]={0};
     while (at<n) {
         if (p[at]!=255) return BAD;
@@ -390,6 +391,7 @@ static ImageStatus jpeg_stream(Book *b, Media *m, Jpeg *j) {
         if (at==n) return BAD;
         unsigned tag=p[at++];
         if (tag==217) {
+            if (has_eob_runs && !j->progressive) return BAD;
             for (unsigned i=0;i<components;++i) if (!j->level[i][0]) return BAD;
             return at==n && components ? GOOD : BAD;
         }
@@ -398,8 +400,10 @@ static ImageStatus jpeg_stream(Book *b, Media *m, Jpeg *j) {
         if (len<2 || len>n-at) return BAD;
         const Byte *d=p+at+2;
         at+=len; len-=2;
-        if (tag==0xc0 || tag==0xc1 || tag==0xc2) {
-            if (components || len<6) return BAD;
+        /* All SOF markers declare frames. Only one 8-bit Huffman DCT frame
+           is supported. DHT, JPG and DAC are not frame headers. */
+        if (tag>=0xc0 && tag<=0xcf && tag!=0xc4 && tag!=0xc8 && tag!=0xcc) {
+            if (tag>0xc2 || components || len<6) return BAD;
             components=d[5]; j->progressive=tag==0xc2;
             if (!components || components>4 || len!=6+3*components || d[0]!=8) return BAD;
             ImageStatus status=dimensions(b,m,be16(d+3),be16(d+1));
@@ -428,10 +432,13 @@ static ImageStatus jpeg_stream(Book *b, Media *m, Jpeg *j) {
             if (len!=2) return BAD;
             j->restart=be16(d);
         } else if (tag==0xc4) {
+            if (!len) return BAD;
             for (size_t k=0;k<len;) {
-                if (len-k<17 || (d[k]&15)>3 || d[k]>19) return BAD;
+                if (len-k<17) return BAD;
                 unsigned table=d[k++];
-                j->table[(table>=16?4:0)+(table&15)]=d+k;
+                unsigned type=table>>4, id=table&15;
+                if (type>1 || id>3) return BAD;
+                const Byte *counts=d+k;
                 unsigned count=0, left=1;
                 for (unsigned i=0;i<16;++i) {
                     unsigned c=d[k++]; count+=c;
@@ -439,16 +446,28 @@ static ImageStatus jpeg_stream(Book *b, Media *m, Jpeg *j) {
                     left=left*2-c;
                 }
                 if (!count || count>256 || count>len-k) return BAD;
-                k+=count;
+                /* Validate every symbol, even in unused or redefined tables.
+                   DHT may precede SOF, so defer the progressive-only check. */
+                for (unsigned i=0;i<count;++i) {
+                    unsigned sym=d[k++];
+                    if (!type) {
+                        if (sym>11) return BAD;
+                    } else {
+                        if ((sym&15)>10) return BAD;
+                        if (!(sym&15) && sym && sym!=0xf0) has_eob_runs=true;
+                    }
+                }
+                j->table[4*type+id]=counts;
             }
         } else if (tag==0xda) {
             if (len<6 || !d[0] || d[0]>components || len!=4u+2*d[0]) return BAD;
-            unsigned mask=0, order[4]={0};
+            unsigned order[4]={0};
             for (unsigned k=0;k<d[0];++k) {
                 unsigned i=0;
                 while (i<components && ids[i]!=d[1+2*k]) ++i;
-                if (i==components || (mask&(1u<<i)) || !(tables&(1u<<quant[i]))) return BAD;
-                order[k]=i; mask|=1u<<i;
+                /* A scan can select a subset, in frame order (not numeric ID order). */
+                if (i==components || (k && i<=order[k-1]) || !(tables&(1u<<quant[i]))) return BAD;
+                order[k]=i;
             }
             ImageStatus status=jpeg_scan(m,j,d,order,&at);
             if (status!=GOOD) return status;

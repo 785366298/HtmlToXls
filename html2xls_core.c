@@ -305,13 +305,32 @@ static unsigned maximum(unsigned a, unsigned b) { return a>b ? a : b; }
 static unsigned col_pixels(const Sheet *s, unsigned col) {
     return (111*s->widths[col]+7)/15;
 }
-static void endpoint(const Sheet *s, const Cell *c, unsigned x, unsigned y, uint16_t *a) {
+/* Return the signed vertical rounding error in 1/256 px, even across rows. */
+static int endpoint(const Sheet *s, const Cell *c, unsigned x, unsigned y, uint16_t *a) {
     unsigned col=c->col, row=c->row;
     while (col<c->right && x>=col_pixels(s,col)) x-=col_pixels(s,col++);
     while (row<c->bottom && y>=s->heights[row]) y-=s->heights[row++];
     unsigned w=col_pixels(s,col), h=s->heights[row];
     a[0]=(uint16_t)col; a[1]=(uint16_t)minimum(1023,(x*1024+w/2)/w);
     a[2]=(uint16_t)row; a[3]=(uint16_t)minimum(255,(y*256+h/2)/h);
+    return (int)(a[3]*h)-(int)(y*256);
+}
+static void anchor(const Sheet *s, const Cell *c, Image *im,
+                   unsigned x, unsigned y, unsigned w, unsigned h) {
+    uint16_t *a=im->anchor;
+    int top=endpoint(s,c,x,y,a+1), bottom=endpoint(s,c,x+w,y+h,a+5);
+    if (a[1]==a[5] && a[2]>=a[6]) ++a[6];
+
+    /* Opposite rounding errors can add up to a full pixel, even collapsing
+       a 1 px picture. Move the less accurate edge one step towards its
+       target. Each step is < 2 px, so the height error becomes < 1 px. */
+    int error=bottom-top;
+    if (error>=256 || error<=-256) {
+        bool adjust_top=(top<0 ? -top : top)>(bottom<0 ? -bottom : bottom);
+        uint16_t *edge=a+(adjust_top ? 3 : 7); /* row, dy */
+        if ((adjust_top ? top : bottom)>0) --edge[1];
+        else if (++edge[1]==256) { ++edge[0]; edge[1]=0; }
+    }
 }
 static unsigned pack(const Book *b, Sheet *s, Cell *c, unsigned width_px,
                      unsigned top, unsigned max_height, bool place) {
@@ -329,14 +348,7 @@ static unsigned pack(const Book *b, Sheet *s, Cell *c, unsigned width_px,
             h=max_height;
         }
         if (x+w+4>width_px) { x=4; y+=line+4; line=0; }
-        if (place) {
-            endpoint(s,c,x,y,im->anchor+1);
-            endpoint(s,c,x+w,y+h,im->anchor+5);
-            if (im->anchor[1]==im->anchor[5] && im->anchor[2]>=im->anchor[6])
-                ++im->anchor[6];
-            if (im->anchor[3]==im->anchor[7] && im->anchor[4]>=im->anchor[8])
-                ++im->anchor[8];
-        }
+        if (place) anchor(s,c,im,x,y,w,h);
         x+=w+4; line=maximum(line,h);
     }
     return y+line+4;
@@ -376,28 +388,36 @@ static bool layout_sheet(Book *b, Sheet *s) {
             if (before==have) break;
         }
     }
-    for (unsigned pass=0;pass<2;++pass) for (size_t i=0;i<s->count;++i) {
+    /* ClientAnchor has 256 vertical divisions. Limit only rows covered by
+       image cells to 511 px. Size text first so a tall neighbour cannot
+       enlarge these rows again after packing, then use the final grid. */
+    enum { SIZE_TEXT, SIZE_IMAGES, PLACE_IMAGES };
+    for (unsigned pass=SIZE_TEXT;pass<=PLACE_IMAGES;++pass) for (size_t i=0;i<s->count;++i) {
         Cell *c=&s->cells[i];
-        if (pass && !c->image_count) continue;
+        if ((pass==SIZE_TEXT) != (c->image_count==0)) continue;
         unsigned chars=0, pixels=0, text=text_units(b,s,c);
         for (unsigned j=c->col;j<=c->right;++j) {
             chars+=s->widths[j]; pixels+=col_pixels(s,j);
         }
         unsigned lines=(text+chars-4)/(chars-3);
         c->wrap=lines>1;
-        unsigned rows=c->bottom-c->row+1, limit=rows*544;
+        unsigned max_row=c->image_count ? 511 : 544;
+        unsigned rows=c->bottom-c->row+1, limit=rows*max_row;
         unsigned want=minimum(limit,lines*((s->bold && !c->row)?32:24));
         if (c->image_count) {
             unsigned top=minimum(want,limit-80), cap=limit-top-8;
             while ((want=pack(b,s,c,pixels,top,cap,false))>limit) cap/=2;
-            if (pass) pack(b,s,c,pixels,top,cap,true);
+            if (pass==PLACE_IMAGES) pack(b,s,c,pixels,top,cap,true);
         }
-        if (pass || want<=24) continue;
+        if (pass==PLACE_IMAGES || (pass==SIZE_TEXT && want<=24)) continue;
         unsigned have=0;
-        for (unsigned r=c->row;r<=c->bottom;++r) have+=s->heights[r];
+        for (unsigned r=c->row;r<=c->bottom;++r) {
+            s->heights[r]=(uint16_t)minimum(s->heights[r],max_row);
+            have+=s->heights[r];
+        }
         while (want>have) {
             for (unsigned r=c->row;r<=c->bottom && want>have;++r) {
-                unsigned add=minimum(544-s->heights[r],(want-have+c->bottom-r)/(c->bottom-r+1));
+                unsigned add=minimum(max_row-s->heights[r],(want-have+c->bottom-r)/(c->bottom-r+1));
                 s->heights[r]+=(uint16_t)add; have+=add;
             }
         }
@@ -654,10 +674,10 @@ static bool read_tag(const Byte **position, const Byte *end, Tag *tag) {
                 value.end = p++;
                 if (p < end && !ascii_space(*p) && *p != '>' && *p != '/') return false;
             } else {
+                /* A slash belongs to an unquoted value until whitespace or '>'. */
                 value.start = p;
                 while (p < end && !ascii_space(*p) && *p != '>') {
                     if (*p == '<' || *p == '"' || *p == 39) return false;
-                    if (*p == '/' && p+1 < end && p[1] == '>') break;
                     ++p;
                 }
                 value.end = p;
@@ -773,17 +793,20 @@ static bool element(Parser *p, const Tag *tag, bool structural) {
 }
 
 static bool comment(Book *b, const Byte **position, const Byte *end) {
-    const Byte *q=*position+4;
-    if ((q<end && *q=='>') || (end-q>=2 && q[0]=='-' && q[1]=='>'))
+    const Byte *body=*position+4;
+    if ((body<end && *body=='>') || (end-body>=2 && body[0]=='-' && body[1]=='>'))
         return fail(b,"HTML 注释开头有误");
-    while (end-q>=3) {
-        if (!memcmp(q,"-->",3)) {
+    for (const Byte *q=body;end-q>=3;++q) {
+        if (q[0]!='-' || q[1]!='-') continue;
+        /* Check the terminator before looking back for a nested opener.
+           The final two dashes are not part of a body ending in "<!". */
+        if (q[2]=='>') {
             *position=q+3;
             return true;
         }
-        if (end-q>=4 && (!memcmp(q,"--!>",4) || !memcmp(q,"<!--",4)))
+        if ((end-q>=4 && q[2]=='!' && q[3]=='>') ||
+            (q-body>=2 && q[-2]=='<' && q[-1]=='!'))
             return fail(b,"HTML 注释结束有误或含嵌套注释");
-        ++q;
     }
     return fail(b,"HTML 注释未闭合");
 }

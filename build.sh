@@ -26,7 +26,7 @@ echo '[2/4] 内部测试程序、异常输入、LibreOffice 读回和压力测�
 gcc "${flags[@]}" -O2 cli.c "${core[@]}" -o build/html2xls_cli
 python3 tests/run.py
 
-echo '[3/4] HtmlToXls v1.1.1 Windows x86_64 GUI'
+echo '[3/4] HtmlToXls v1.1.2 Windows x86_64 GUI'
 if python3 scripts/zig.py; then
     compiler='Zig 0.13.0'
     python3 scripts/resources.py

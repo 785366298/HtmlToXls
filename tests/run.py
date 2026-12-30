@@ -41,7 +41,10 @@ def release_metadata():
         if not path.exists() and name.endswith(".md"):
             continue
         text=path.read_text(encoding="utf-8")
-        assert "HtmlToXls v1.1.1" in text and not re.search(r"v1\.1(?!\.1\b)|1\.1\.0\.0", text),name
+        assert "HtmlToXls v1.1.2" in text,name
+        assert set(re.findall(r"\bv1(?:\.\d+)+\b",text))=={"v1.1.2"},name
+        if name in ("TASK.md","progress-v11.md"):
+            assert set(re.findall(r"\b1\.\d+\.\d+\.\d+\b",text))=={"1.1.2.0"},name
         if name=="progress-v11.md":
             assert "build/checksums.txt" in text and "build/allocations.txt" in text
             assert not re.search(r"\b[a-fA-F0-9]{64}\b|\d+\s*(次|处)\s*(内存)?分配",text)
@@ -127,6 +130,9 @@ def validation():
             "<svg><title><![CDATA[X</title></svg>", "<svg><title>X</svg>",
             "A<!-->X<!--Y-->B", "A<!-->X<td>B<!--Y-->C", "A<!--->X<td>B<!--Y-->C",
             "A<!--X--!>B<!--Y-->C", "A<!--X--!><td>B<!--Y-->C", "A<!--X<!--Y-->B",
+            "A<!-->B", "A<!--FAKE<!--->B", "A<!--FAKE<!--!>B", "A<!--FAKE<!--",
+            "A<!--FAKE<!--X-->Y-->B", "A<!--FAKE<!---->B", "A<!--FAKE<!-->B<!--",
+            "A<td colspan=2/>B", "A<td rowspan=1/>B",
             "<b>A</i>", "A</script>B", "A</style>B", "</title>", "</textarea>",
             "<b><i>A</b></i>", "A</span>", "<x-f>A</x-f.a>", "</br>", "</>",
             "<b>A<td>B</b>", "<b>"+table("</b>")+"</b>",
@@ -237,12 +243,15 @@ def fixtures():
         <td><svg><title><![CDATA[X]]></title></svg>
         <td><svg><title>中&amp;<![CDATA[<&amp;>😀]]>尾</title></svg>
         <td>A<!---->X<!--Y-->B<td>A<!-- <td> -- x -->B
+        <tr><td>A<!--FAKE<!-->B<td>A<!--<!-->B<td>A<!--FAKE<! -->B
+        <td>A<!--FAKE<!-->B<!---->C<td>X<!--<!--><td>Y
         <tr><td>&lt;|&Lt;|&LT;|&gt;|&Gt;|&GT;|&aMp;|&AMP;|&amp;
         <td>&quot;&QUOT;&apos;&#39;&#x1F600;&nbsp;Z<td>&lT; &gT; &fake; &NbSp;
         <td><img alt="&Lt; &aMp; &gt;"><td><B><i>A</I></b><br>Y
         <td><p>A<p>B<ul><li>C<li>D</ul>
         <tbody><tr><th>E<th>F</table></html>""",
         [("FAKE ≪", [["AXB", "AXB", "X", "中&<&amp;>😀尾", "AXB", "AB"],
+                    ["AB", "AB", "AB", "ABC", "X", "Y"],
                     ["<|≪|<|>|≫|>|&aMp;|&|&", "\"\"''😀 Z", "&lT; &gT; &fake; &NbSp;",
                      "[图片: ≪ &aMp; >]", "A Y", "ABCD"], ["E", "F"]], [])], 1)
     add("entity-names", table("1","&Lt;")+table("2","&lt;")+table("3","&LT;")+

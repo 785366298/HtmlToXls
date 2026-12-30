@@ -96,19 +96,88 @@ def children(data):
     assert at==len(data)
 
 
-def unpack_art(path, sources):
+def native_shapes(path):
+    """Read the description and ClientAnchor of each object in a one-sheet fixture."""
     stream=workbook(path)
-    g=list(records(stream))
+    off,=[u32(v,0) for k,v in records(stream) if k==0x85]
+    recs=list(records(stream,off))
+    (kind,_,drawing),=children(b"".join(v for k,v in recs if k==0xec))
+    assert kind==0xf002
+    _,(_,_,group)=children(drawing)
+    items=[]
+    for _,_,shape in list(children(group))[1:]:
+        _,opt,anchor,_=children(shape)
+        assert opt[:2]==(0xf00b,3) and u16(opt[2],12)==0x8381 and anchor[0]==0xf010
+        items.append((opt[2][18:-2].decode("utf-16le"),struct.unpack("<9H",anchor[2])))
+    assert len(items)==sum(k==0x5d for k,v in recs)
+    return recs,items
+
+
+def attribute_slashes(create, png):
+    # H6. Only a slash outside the attribute value introduces a self-closing tag.
+    endings=['FAKE/>','FAKE/ >','"FAKE/"/>','FAKE />','/>']
+    alts=["FAKE/","FAKE/","FAKE/","FAKE","/"]
+    src="data:image/png;base64,"+base64.b64encode(png).decode()
+    html='<table><tr>'+''.join('<td>A<img src="example.png" alt='+v+'B' for v in endings)
+    html+='<td>A<img src=/>B<td>X<br/>Y<tr>'
+    html+=''.join('<td><img src="'+src+'" alt='+v for v in endings)+'</table>'
+    grid=[["A[图片: "+v+"]B" for v in alts]+["A[图片]B","X Y"],[""]*5]
+    path=create("attribute-slashes",html,[("Table1",grid,[])],
+                "5 张图片已嵌入（1 份媒体），6 张图片未嵌入（损坏 0，不支持 0，外部 6，超限 0）")
+    assert [alt for alt,_ in native_shapes(path)[1]]==alts
+    return path,alts
+
+
+def tall_pictures(create):
+    # L5. The first row includes the one-pixel sample size and all 14 audit
+    # heights. The next two force opposite rounding errors in both directions.
+    rows=[([(1,1)]+[(48,h) for h in (1,10,30,50,64,72,100,128,180,200,256,320,400,500)],2000),
+          ([(1,1),(48,3)],17*55), ([(48,2),(48,7)],18*55), ([],2000)]
+    html="<table>"
+    expected=[]
+    grid=[]
+    for r,(sizes,n) in enumerate(rows):
+        html+="<tr>"
+        for c,(w,h) in enumerate(sizes):
+            raw=picture("PNG",(w,h),"noise")
+            expected.append((c,r,4,4,w,h,raw))
+            html+="<td>"+img(raw)
+        html+="<td>"+"A"*n
+        grid.append([""]*len(sizes)+["A"*n])
+    path=create("tall-pictures",html+"</table>",[("Table1",grid,[])],
+                "19 张图片已嵌入（18 份媒体），0 张图片未嵌入")
+    recs,shapes=native_shapes(path)
+    heights=[u16(v,6)/15 for k,v in recs if k==0x208]
+    assert heights==[511,408,432,544],heights
+    errors=[]
+    for (_,a),(c,r,_,y,_,h,_) in zip(shapes,expected,strict=True):
+        assert a[1]==a[5]==c and a[3]==a[7]==r and 0<=a[4]<a[8]<256
+        y1,y2=(a[i]*heights[r]/256 for i in (4,8))
+        errors.extend([abs(y1-y),abs(y2-y-h),abs(y2-y1-h)])
+    assert max(errors)<1,errors
+    print(f"PASS XLS 高行图片纵向端点与高度，最大误差 {max(errors):.4f} px")
+    return path,expected
+
+
+def drawing_group(g):
     ix=next(i for i,(k,v) in enumerate(g) if k==0xeb)
     parts=[g[ix][1]]
     while g[ix+1][0]==0x3c:
         ix+=1
         parts.append(g[ix][1])
-    assert len(parts)>=3 and all(len(p)==8224 for p in parts[:-1])
+    assert all(len(p)==8224 for p in parts[:-1])
     (kind,_,root),=children(b"".join(parts))
     assert kind==0xf000
     group=list(children(root))
     assert [k for k,_,_ in group]==[0xf006,0xf001,0xf00b,0xf11e]
+    return group,len(parts)
+
+
+def unpack_art(path, sources):
+    stream=workbook(path)
+    g=list(records(stream))
+    group,count=drawing_group(g)
+    assert count>=3
     assert struct.unpack("<8I",group[0][2])==(2050,3,7,2,1,5,2,2)
     media=list(children(group[1][2]))
     assert group[1][1]==len(media)==4
@@ -195,6 +264,49 @@ def check_export(path, expected, media):
     print(f"PASS Calc {path.stem}，{len(expected)} 表 {len(errors)} 图 {media} 媒体，内部引用、像素、锚点与尺寸，最大误差 {max(errors):.3f} px")
 
 
+def jpeg_matrix(example, run):
+    # Same 360 encodings as the audit batch, checked in one workbook.
+    cases=[]
+    for mode in ("L","RGB","CMYK"):
+        for sub in (0,1,2):
+            for size in ((1,1),(33,17),(128,128),(2,219),(201,3)):
+                for progressive in (True,False):
+                    for color in ("black","noise"):
+                        if size==(1,1):
+                            im=Image.new(mode,size)
+                        else:
+                            im=Image.open(io.BytesIO(picture("PNG",size,color))).convert(mode)
+                        for restart in (0,4):
+                            buf=io.BytesIO()
+                            im.save(buf,"JPEG",progressive=progressive,subsampling=sub,
+                                    quality=94,restart_marker_blocks=restart)
+                            cases.append(buf.getvalue())
+    assert len(cases)==360
+    # Component IDs need not increase numerically. Only their frame positions matter.
+    remapped=bytearray(picture("JPEG",(20,24),"green"))
+    frame=remapped.index(b"\xff\xc0")
+    scan=remapped.index(b"\xff\xda")
+    for i,ident in enumerate((7,2,5)):
+        remapped[frame+10+3*i]=remapped[scan+5+2*i]=ident
+    assert pixels(remapped)[0]==(20,24)
+    cases.append(bytes(remapped))
+    src=example("jpeg-matrix","<table>"+"".join("<tr><td>"+img(raw,"jpeg") for raw in cases)+"</table>")
+    dst=src.with_suffix(".xls")
+    report=run(src,dst,"--force")
+    unique=list(dict.fromkeys(cases))
+    assert f"361 张图片已嵌入（{len(unique)} 份媒体），0 张图片未嵌入" in report,report
+    stream=workbook(dst)
+    g=list(records(stream))
+    group,_=drawing_group(g)
+    off,=[u32(v,0) for k,v in g if k==0x85]
+    assert sum(k==0x5d for k,v in records(stream,off))==len(cases)
+    for (tag,fmt,item),raw in zip(children(group[1][2]),unique,strict=True):
+        assert (tag,fmt)==(0xf007,5)
+        (blip,_,payload),=children(item[36:])
+        assert blip==0xf01d and payload[17:]==raw
+    print("PASS 360 张顺序和渐进 JPEG 及非递增分量 ID 对照，核对 OBJ 数和原始媒体字节")
+
+
 def jpeg_scans(create):
     # M6. The same synthetic 20x24 green rectangle and SOS edit as the audit.
     good=picture("JPEG",(20,24),"green",progressive=True)
@@ -228,17 +340,41 @@ def jpeg_scans(create):
         good[:refine]+b"\x00"+good[refine:],  # extra entropy byte
         good[:-3]+good[-2:],  # shortened last scan with EOI
     ]
-    assert len(invalid)==14
+    # M6. Keep used codes intact when adding an illegal symbol at length 16.
+    for raw in (sequential,good):
+        sos=raw.index(b"\xff\xda")
+        dht=raw.index(b"\xff\xc4")
+        assert raw[sos+4]==3 and raw[dht+4]==0
+        end=dht+21+sum(raw[dht+5:dht+21])
+        extra=bytearray(raw)
+        extra[dht+2:dht+4]=(int.from_bytes(raw[dht+2:dht+4],"big")+1).to_bytes(2,"big")
+        extra[dht+20]+=1
+        extra[end:end]=b"\xff"
+        invalid.extend([
+            raw[:sos+7]+raw[sos+9:sos+11]+raw[sos+7:sos+9]+raw[sos+11:],
+            raw[:sos+7]+raw[sos+5:sos+7]+raw[sos+9:],  # duplicate component
+            raw[:dht+4]+b"\x20"+raw[dht+5:],  # illegal DHT class
+            raw[:end-1]+b"\xff"+raw[end:],  # last DC category (unused in sequential)
+            bytes(extra),
+            raw[:sos]+b"\xff\xc3\x00\x02"+raw[sos:],  # unexpected SOF3
+            raw[:sos]+b"\xff\xcf\x00\x02"+raw[sos:],
+            raw[:sos]+b"\xff\xc4\x00\x02"+raw[sos:],  # empty DHT
+        ])
+    # Never-selected tables preceding SOF, including a run reserved for progressive AC.
+    for table,sym in ((0x03,12),(0x13,0x0b),(0x13,0x10),(0x23,0),(0x04,0)):
+        unused=b"\xff\xc4\x00\x14"+bytes([table,1])+bytes(15)+bytes([sym])
+        invalid.append(sequential[:2]+unused+sequential[2:])
+    n=len(invalid)
     cases=[good,sequential,noise]+invalid
     path=create("jpeg-scans","<table>"+"".join("<tr><td>A"+img(raw,"jpeg")+"B" for raw in cases)+"</table>",
-                [("Table1",[["AB"]]*3+[["A[图片: FAKE]B"]]*14,[])],
-                "3 张图片已嵌入（3 份媒体），14 张图片未嵌入（损坏 14，不支持 0，外部 0，超限 0）")
+                [("Table1",[["AB"]]*3+[["A[图片: FAKE]B"]]*n,[])],
+                f"3 张图片已嵌入（3 份媒体），{n} 张图片未嵌入（损坏 {n}，不支持 0，外部 0，超限 0）")
     stream=workbook(path)
     sheet,=[u32(v,0) for k,v in records(stream) if k==0x85]
     assert sum(k==0x5d for k,_ in records(stream,sheet))==3
     assert all(raw in stream for raw in (good,sequential,noise))
     assert all(raw not in stream for raw in invalid)
-    print("PASS 渐进与顺序 JPEG 原字节和 OBJ，14 种扫描异常均占位并计损坏")
+    print(f"PASS 渐进与顺序 JPEG 原字节和 OBJ，{n} 种帧、表及扫描异常均占位并计损坏")
     return path, (good,sequential,noise)
 
 
@@ -265,7 +401,10 @@ def images(expected, example, run, sample):
     unpack_art(pictures,[png,jpg,gif,noise])
     print("PASS PNG 每 76 字符 LF 折行、JPEG 每 76 字符 CRLF 折行，5 张嵌入、4 份媒体")
     data_uris(create)
+    slashes,alts=attribute_slashes(create,png)
+    tall,positions=tall_pictures(create)
     scans,originals=jpeg_scans(create)
+    jpeg_matrix(example,run)
     wide=picture("PNG",(200,90),"orange")
     big=picture("PNG",(1184,400),"green")
     trans=picture("GIF",(32,20),"red",transparency=0)
@@ -307,6 +446,11 @@ def images(expected, example, run, sample):
     assert "1000 张图片已嵌入（1 份媒体），1 张图片未嵌入" in out and "超限 1" in out
     print("PASS 8 图/格、500 图/表、1000 图/簿与 2 MiB 文件限额")
     def inspect():
+        with ZipFile(slashes.with_suffix(".xlsx")) as z:
+            drawing=ET.fromstring(z.read("xl/drawings/drawing1.xml"))
+            assert [v.get("descr") for v in drawing.iterfind(".//{*}cNvPr")]==alts
+        print("PASS 未加引号的 alt 和 src 末尾斜杠、占位、外部计数及 XLS 和 Calc 对象说明")
+        check_export(tall,[positions],18)
         check_export(scans,[[(0,0,4,28,20,24,originals[0]),(0,1,4,28,20,24,originals[1]),
                             (0,2,4,28,33,27,originals[2])]],3)
         check_export(pictures,[[(1,1,4,4,24,16,png),(1,1,32,4,20,24,jpg),(2,1,4,4,32,20,gif),
