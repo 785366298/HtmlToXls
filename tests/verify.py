@@ -11,6 +11,11 @@ from zipfile import ZipFile
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build"
 MAGIC = bytes.fromhex("D0 CF 11 E0 A1 B1 1A E1")
+# L10. Expected text, COLINFO width and wrap flag on either side of the cap.
+PERCENT_CASES = [("FAKE-"+"%20"*15+"-END",69,False)] + [
+    ("FAKE-"+"%"*n+"-END",width,wrap) for n,width,wrap in
+    ((30,63,False),(32,66,False),(35,71,False),(40,79,False),
+     (41,80,True),(45,80,True),(46,80,True))]
 
 
 def u16(buf, offset):
@@ -79,7 +84,7 @@ def check_format(path):
     fonts = [u16(v, 6) for k, v in global_records if k == 0x31]
     styles = [v for k, v in global_records if k == 0xe0]
     assert sheets
-    for sheet in sheets:
+    for index,sheet in enumerate(sheets):
         sheet_records = list(records(stream, sheet))
         assert sheet_records[0][0] == 0x809 and u16(sheet_records[0][1], 2) == 0x10
         window = next(v for k, v in sheet_records if k == 0x23e)
@@ -104,6 +109,11 @@ def check_format(path):
             assert widths==[8,4,4,4,4,8,8,8,8],widths
         if path.stem in ("display","head"):
             assert widths[0]>=32 and heights[0]==480
+        if path.stem=="percent-width":
+            _,width,wrap=PERCENT_CASES[index]
+            cell=next(v for k,v in sheet_records if k==0xfd and u16(v,2)==0)
+            assert widths[0]==width and heights==[720 if wrap else 360]
+            assert bool(styles[u16(cell,4)][6]&8)==wrap
         if path.stem == "synthetic":
             assert widths[4]>=38 and widths[5]>=24 and widths[9]>=29
             assert heights==[480,360,360] and not u16(setup,10)&2
@@ -332,10 +342,15 @@ def layout_checks():
     targets = {"display":["FAKEWWWWMMMM88WW","FAKEWM@example.com","FAKEWWWWWWWWWWWW"],
                "head":["FAKEWWWWWWWWWWWW"]*2,
                "synthetic":["FAKESECRETEXAMPLE000","FAKESECRETEXAMPLE111"],
-               "percent-width":["FAKE-"+"%20"*15+"-END"]}
+               "percent-width":[v for v,_,_ in PERCENT_CASES]}
     calc([BUILD/(name+".xls") for name in targets],"pdf")
     for name, wanted in targets.items():
         text=subprocess.check_output(["pdftotext","-layout",BUILD/(name+".pdf"),"-"],text=True)
+        if name=="percent-width":
+            for page,val in zip(text.rstrip().split("\f"),wanted,strict=True):
+                assert page.count("NEXT")==1 and "".join(page.replace("NEXT","").split())==val,(val,page)
+            print("PASS L10 Calc PDF 相邻 NEXT，连续百分号与 %20，宽度上限前后末尾 -END 完整")
+            continue
         for val in wanted:
             assert text.count(val)>=wanted.count(val),(name,val,text)
     print("PASS 表头样式、边框、打印标题、横向一页宽，Calc PDF 相邻非空列 display/head/synthetic 末位完整")

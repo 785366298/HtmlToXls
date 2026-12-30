@@ -305,7 +305,8 @@ static unsigned width(const Text *t) {
             (c>=0xfe10 && c<=0xfe6f) || (c>=0xff01 && c<=0xff60)) n+=20;
         else if (c=='W' || c=='@') n+=19;
         else if (c=='M' || c=='m') n+=17;
-        else if (c=='w' || c=='%' || (c>='A' && c<='Z')) n+=14;
+        else if (c=='%') n+=16; /* Arial 10: about 1.6 digits, including long runs. */
+        else if (c=='w' || (c>='A' && c<='Z')) n+=14;
         else n+=10;
     }
     return n;
@@ -722,10 +723,6 @@ static bool name_codepoint(uint32_t c) {
            alpha(c) || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
            c == ':' || c == '.';
 }
-static bool name_char(unsigned c) {
-    return alpha(c) || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
-           c == ':' || c == '.';
-}
 static bool read_tag(const Byte **position, const Byte *end, Tag *tag) {
     const Byte *p = *position+1;
     if (*p == '/') { tag->closing = true; ++p; }
@@ -816,8 +813,37 @@ static bool raw_element(Book *b, const Byte **position, const Byte *end,
                         Slice name, bool svg, Slice *body) {
     const Byte *p = *position;
     size_t n = (size_t)(name.end-name.start);
+    bool html_script=!svg && equal(name,"script");
+    enum { DATA, ESCAPED, DOUBLE_ESCAPED } state=DATA;
+    unsigned dashes=0;
     while (p<end) {
+        /* Both escape layers have dash and dash-dash substates. A longer
+           run stays in dash-dash, and only an immediate '>' leaves it. */
+        if (state!=DATA) {
+            if (*p=='-') {
+                if (dashes<2) ++dashes;
+                ++p;
+                continue;
+            }
+            if (*p=='>' && dashes==2) state=DATA;
+            dashes=0;
+        }
         if (*p!='<') { ++p; continue; }
+        if (html_script && state==DATA && end-p>=4 && !memcmp(p,"<!--",4)) {
+            state=ESCAPED;
+            dashes=2; /* The opener itself supplies both dashes in <!-->. */
+            p+=4;
+            continue;
+        }
+        if (state==ESCAPED && (size_t)(end-p)>=n+2 &&
+            equal((Slice){p+1,p+1+n},"script")) {
+            const Byte *q=p+1+n;
+            if (ascii_space(*q) || *q=='>' || *q=='/') {
+                state=DOUBLE_ESCAPED;
+                p=q+1;
+                continue;
+            }
+        }
         /* In SVG only, a matching close inside one of these regions is
            literal. Consume the whole region before searching again. */
         if (svg && end-p>=9 && !memcmp(p,"<![CDATA[",9)) {
@@ -831,71 +857,21 @@ static bool raw_element(Book *b, const Byte **position, const Byte *end,
         if ((size_t)(end-p)>=n+3 && p[1]=='/') {
             size_t i=0;
             while (i<n && lower(p[i+2]) == lower(name.start[i])) ++i;
-            const Byte *q = p+2+n;
-            if (i == n && name_char(*q)) {
-                ++p; /* e.g. </scriptx> is ordinary script text */
-                continue;
-            }
-            while (q < end && ascii_space(*q)) ++q;
-            if (i == n && q < end && *q == '>') {
-                *body = (Slice){*position,p};
-                *position = q+1;
-                return true;
-            }
-            /* A close tag for a raw element is a hard boundary.  Do not
-               search past </script attr> or </style/>, which would swallow
-               subsequent table text. */
-            if (i == n) break;
-        }
-        ++p;
-    }
-    return fail(b,"script、style 或文本标签未闭合或结束标签有误");
-}
-
-/* HTML script data has two escape layers.  A comment opener enters the
-   escaped state, a nested <script> opener enters double-escaped state, and a
-   matching close in that state only returns to escaped state.  The comment
-   terminator leaves escaped state for ordinary script data, where the next
-   real </script> closes the element.  This is deliberately scoped to HTML
-   script data.  SVG raw elements keep the CDATA/comment-aware scanner above,
-   and arbitrary HTML comments continue using comment(). */
-static bool raw_html_script(Book *b, const Byte **position, const Byte *end,
-                            Slice name, Slice *body) {
-    enum { SCRIPT_DATA, SCRIPT_ESCAPED, SCRIPT_DOUBLE } state=SCRIPT_DATA;
-    const Byte *start=*position, *p=start;
-    size_t n=(size_t)(name.end-name.start);
-    while (p<end) {
-        if (state==SCRIPT_DATA && end-p>=4 && !memcmp(p,"<!--",4)) {
-            state=SCRIPT_ESCAPED; p+=4; continue;
-        }
-        if (state!=SCRIPT_DATA && end-p>=3 && !memcmp(p,"-->",3)) {
-            state=SCRIPT_DATA; p+=3; continue;
-        }
-        if (p[0]=='<' && (size_t)(end-p)>=n+3 && p[1]=='/') {
-            size_t i=0;
-            while (i<n && lower(p[i+2])==lower(name.start[i])) ++i;
-            const Byte *q=p+2+n;
-            if (i==n && q<end && name_char(*q)) {
-                ++p; /* e.g. </scriptx> is ordinary script text */
-                continue;
-            }
-            if (i==n) {
+            const Byte *q=p+2+n, *next=q;
+            /* A longer name such as </script示> is literal raw text. Use
+               the same UTF-8 boundary as read_tag, even in escaped data. */
+            if (i==n && !name_codepoint(utf8(&next,end))) {
                 while (q<end && ascii_space(*q)) ++q;
-                if (q<end && *q=='>') {
-                    if (state==SCRIPT_DOUBLE) { state=SCRIPT_ESCAPED; p=q+1; continue; }
-                    *body=(Slice){start,p}; *position=q+1; return true;
+                /* Never scan past a malformed close such as </style/>. */
+                if (q==end || *q!='>') break;
+                if (state==DOUBLE_ESCAPED) {
+                    state=ESCAPED;
+                    p=q+1;
+                    continue;
                 }
-                return fail(b,"script、style 或文本标签未闭合或结束标签有误");
-            }
-        }
-        if (state==SCRIPT_ESCAPED && (size_t)(end-p)>=n+2 && p[0]=='<') {
-            size_t i=0;
-            while (i<n && lower(p[1+i])==lower(name.start[i])) ++i;
-            const Byte *q=p+1+n;
-            if (i==n && (q==end || ascii_space(*q) || *q=='>' || *q=='/')) {
-                state=SCRIPT_DOUBLE;
-                p=q;
-                continue;
+                *body=(Slice){*position,p};
+                *position=q+1;
+                return true;
             }
         }
         ++p;
@@ -1037,10 +1013,7 @@ static bool parse(Parser *p, const Byte *cur, const Byte *end) {
                             (is(&tag,"title") && !p->sheet && !in_svg(p)))) {
             Slice body;
             if (tag.self_closing) return fail(b,"script、style 或文本标签不能自闭合");
-            bool raw_ok = is(&tag,"script") && !svg_raw
-                ? raw_html_script(b,&cur,end,tag.name,&body)
-                : raw_element(b,&cur,end,tag.name,svg_raw,&body);
-            if (!raw_ok) return false;
+            if (!raw_element(b,&cur,end,tag.name,svg_raw,&body)) return false;
             if (is(&tag,"title") && !p->sheet && !p->title.len &&
                 !content(b,&p->title,body,false)) return false;
             if (is(&tag,"textarea") && target(p) && !content(b,target(p),body,cell)) return false;

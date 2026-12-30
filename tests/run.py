@@ -5,8 +5,9 @@ import re
 import subprocess
 import resource
 import tempfile
+import xml.etree.ElementTree as ET
 
-from verify import (BUILD, ROOT, MAGIC, calc, compare, compare_stress, check_format,
+from verify import (BUILD, ROOT, MAGIC, PERCENT_CASES, calc, compare, compare_stress, check_format,
                     check_stress, workbook, records, u16, u32)
 
 CLI = BUILD/"html2xls_cli"
@@ -35,6 +36,8 @@ def example(name, html):
 
 
 def release_metadata():
+    version=ET.parse(ROOT/"HtmlToXls.manifest").find("{*}assemblyIdentity").get("version")
+    label="v"+version.rsplit(".",1)[0]
     # Source-only build mirrors omit the release notes.
     for name in ("README.md","TASK.md","progress-v11.md","build.sh","main_win32.c",
                  "tests/winmock.c","scripts/check_pe.py","scripts/resources.py","HtmlToXls.manifest"):
@@ -42,12 +45,12 @@ def release_metadata():
         if not path.exists() and name.endswith(".md"):
             continue
         text=path.read_text(encoding="utf-8")
-        if name not in ("scripts/resources.py","HtmlToXls.manifest"):
-            assert "HtmlToXls v1.1.5" in text,name
-            assert set(re.findall(r"\bv1(?:\.\d+)+\b",text))=={"v1.1.5"},name
+        if name not in ("scripts/resources.py","scripts/check_pe.py","HtmlToXls.manifest"):
+            assert "HtmlToXls "+label in text,name
+            assert set(re.findall(r"\bv1(?:\.\d+)+\b",text))=={label},name
         versions=set(re.findall(r"\b1\.\d+\.\d+\.\d+\b",text))
-        if name in ("TASK.md","progress-v11.md","scripts/resources.py","scripts/check_pe.py","HtmlToXls.manifest"):
-            assert versions=={"1.1.5.0"},name
+        if name in ("TASK.md","progress-v11.md","scripts/check_pe.py","HtmlToXls.manifest"):
+            assert versions=={version},name
         else:
             assert not versions,name
         if name=="progress-v11.md":
@@ -166,6 +169,12 @@ def validation():
         bad += ["</script>"+table("X"), table("X")+"</style>",
                 "<table><caption><b>A</i></caption><tr><td>B</table>"]
         bad.append(table("A<x-示例>X</x-别名>B"))
+        bad += [table("<script><!--<script></script>"),
+                table("A<script><!--x</script attr>Y</script>B"),
+                table("A<textarea>X</textarea/>Y</textarea>B"),
+                "<title>FAKE</title attr>X</title>"+table("AB")]
+        for tag in ("script","style","textarea"):
+            bad.append(table(f"A<{tag}>X</{tag}示>B"))  # No real close.
         for case in bad:
             src.write_bytes(case if isinstance(case, bytes) else case.encode())
             message = run(src, dst, status=1)
@@ -328,6 +337,32 @@ def fixtures():
                       f"</foreignObject><{tag}/></SVG>B"]
     add("svg-raw","<table><tr><td>"+"<td>".join(svg_cases)+"</table>",
         [("Table1",[["AXB"]*len(svg_cases)],[])])
+    # H9. A premature or a missed exit changes the number of real columns.
+    bodies=["<!--><script>", "<!---><script>", "<!-->x<ScRiPt >", "<!----><script>",
+            "<!--FAKE--><script>", "<script>", "<!--<script>---><script>",
+            "<!--<script></script>FAKE<td>Y<script>-->",
+            "<!--x-><script></script>FAKE<td>Y-->",  # One dash cannot exit.
+            "<!--<script>x-></script>FAKE<td>Y-->",
+            "<!--<script></script示></script>FAKE<td>Y-->"]
+    rows=[f'<tr><td>A<script>const a="{body}";</script>B</td>'
+          '<td>C<script>const b="-->";</script>D</td></tr>' for body in bodies]
+    rows.append('<tr><td>A<svg><foreignObject><div><script><!--><script></script>B'
+                '<script>--></script></div></foreignObject></svg>D</td><td>X</td></tr>')
+    add("script-escapes","<table>"+"".join(rows)+"</table>",
+        [("Table1",[["AB","CD"]]*len(bodies)+[["ABD","X"]],[])])
+    # M15. The slash in the literal title text is removed by sheet-name cleanup.
+    title="<title>A</title示></titleé></title😀>B</title>"
+    rows=[]
+    grid=[]
+    for suffix in ("示","é","😀","x",".示","\u0301"):
+        value=f"FAKE</textarea{suffix}>X"
+        rows.append(f'<tr><td>A<script>const s="FAKE</script{suffix}>X";</script>B'
+                    f'<td>A<style>FAKE</style{suffix}>X</style>B'
+                    f'<td>A<textarea>{value}</textarea>B'
+                    f'<td>A<svg><script></script{suffix}></script></svg>B')
+        grid.append(["AB","AB","A"+value+"B","AB"])
+    add("raw-names",title+"<table>"+"".join(rows)+"</table>",
+        [("A<title示><titleé><title😀>B",grid,[])])
     add("span-entities","<table><tr><td colspan=&#50;>A<td>B<tr><td>C<td>D</table>"
         "<table><tr><td rowspan=&#x32;>A<td>B<tr><td>C<td>D</table>"
         "<table><tr><td rowspan='&#48;' colspan='&#32;&#X0032;&#9;'>A<td>B<tr><td>C</table>"
@@ -365,9 +400,9 @@ def fixtures():
         html="<table>"+"".join("<tr>"+("<th>" if i==0 else "<td>")+
                 ("<th>" if i==0 else "<td>").join(row) for i,row in enumerate(grid))+"</table>"
         add(name,html,[("Table1",grid,[])])
-    percent = "FAKE-" + "%20"*15 + "-END"
-    add("percent-width", "<table><tr><td>"+percent+"<td>NEXT</table>",
-        [("Table1", [[percent, "NEXT"]], [])])
+    # Independent sheets keep the widest test from masking clipping in the others.
+    add("percent-width","".join("<table><tr><td>"+v+"<td>NEXT</table>" for v,_,_ in PERCENT_CASES),
+        [(f"Table{i}",[[v,"NEXT"]],[]) for i,(v,_,_) in enumerate(PERCENT_CASES,1)])
     for path in expected:
         check_format(path)
     print("PASS CFB 链、BIFF8 BOF、文本格式、列宽、加粗、冻结窗格、BLANK")

@@ -26,7 +26,7 @@ echo '[2/4] 内部测试程序、异常输入、LibreOffice 读回和压力测�
 gcc "${flags[@]}" -O2 cli.c "${core[@]}" -o build/html2xls_cli
 python3 tests/run.py
 
-echo '[3/4] HtmlToXls v1.1.5 Windows x86_64 GUI'
+echo '[3/4] HtmlToXls v1.1.6 Windows x86_64 GUI'
 if python3 scripts/zig.py; then
     compiler='Zig 0.13.0'
     python3 scripts/resources.py
@@ -50,6 +50,7 @@ fi
 
 echo '[4/4] 验证 PE 架构、子系统、DLL、图标、版本和 DPI 清单'
 python3 scripts/check_pe.py
+python3 tests/pe_versions.py
 mv -f build/HtmlToXls.exe HtmlToXls.exe
 printf '%s\n' "$compiler" > build/windows-compiler.txt
 sha256sum HtmlToXls.exe build/synthetic.xls > build/checksums.txt

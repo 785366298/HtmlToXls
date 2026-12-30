@@ -2,6 +2,7 @@
 from io import BytesIO
 from pathlib import Path
 from struct import pack
+import xml.etree.ElementTree as ET
 from PIL import Image, ImageDraw
 
 
@@ -21,11 +22,18 @@ def block(key, value=b"", children=(), text=True):
     return pack("<HHH",len(data),len(value)//(2 if text else 1),int(text))+data[6:]
 
 
-def version():
-    fixed = pack("<13I",0xfeef04bd,0x10000,0x10001,0x40000,0x10001,0x40000,0x3f,0,0x40004,1,0,0,0)
-    fields = dict(FileDescription="HTML 表格转 Excel 工作簿", FileVersion="1.1.5.0",
+def version(manifest):
+    value = ET.fromstring(manifest).find("{*}assemblyIdentity").get("version")
+    numbers = tuple(map(int,value.split(".")))
+    if len(numbers)!=4 or any(n<0 or n>65535 for n in numbers):
+        raise ValueError("应用清单版本必须包含四个 16 位无符号整数")
+    major,minor,patch,revision = numbers
+    ms,ls = (major<<16)|minor, (patch<<16)|revision
+    text = ".".join(map(str,numbers))
+    fixed = pack("<13I",0xfeef04bd,0x10000,ms,ls,ms,ls,0x3f,0,0x40004,1,0,0,0)
+    fields = dict(FileDescription="HTML 表格转 Excel 工作簿", FileVersion=text,
                   InternalName="HtmlToXls", OriginalFilename="HtmlToXls.exe",
-                  ProductName="HtmlToXls", ProductVersion="1.1.5.0")
+                  ProductName="HtmlToXls", ProductVersion=text)
     table = block("080404B0",children=[block(k,wide(v)) for k,v in fields.items()])
     lang = block("Translation",pack("<HH",0x804,1200),text=False)
     return block("VS_VERSION_INFO",fixed,[block("StringFileInfo",children=[table]),
@@ -61,8 +69,9 @@ def icons():
 
 
 def generate():
-    data = resource(0,0,b"")+icons()+resource(16,1,version())
-    data += resource(24,1,Path("HtmlToXls.manifest").read_bytes())
+    manifest = Path("HtmlToXls.manifest").read_bytes()
+    data = resource(0,0,b"")+icons()+resource(16,1,version(manifest))
+    data += resource(24,1,manifest)
     Path("build/html2xls.res").write_bytes(data)
 
 

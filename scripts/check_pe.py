@@ -8,6 +8,8 @@ import sys
 import xml.etree.ElementTree as ET
 from PIL import Image
 
+EXPECTED_VERSION = "1.1.6.0"
+title = "HtmlToXls v"+EXPECTED_VERSION.rsplit(".",1)[0]
 exe = Path(sys.argv[1]) if len(sys.argv)>1 else Path("build/HtmlToXls.exe")
 p = subprocess.check_output(["objdump", "-p", exe], text=True)
 exe.with_name("objdump.txt").write_text(p)
@@ -26,7 +28,7 @@ for name in ("GetOpenFileNameW", "GetSaveFileNameW", "CreateThread", "DragQueryF
 if not __debug__:
     raise RuntimeError("PE verification requires assertions")
 data = exe.read_bytes()
-assert "HtmlToXls v1.1.5\0".encode("utf-16le") in data
+assert (title+"\0").encode("utf-16le") in data
 pe = struct.unpack_from("<I",data,60)[0]
 count = struct.unpack_from("<H",data,pe+6)[0]
 table = pe+24+struct.unpack_from("<H",data,pe+20)[0]
@@ -71,8 +73,16 @@ for j,n in enumerate((16,24,32,48,256)):
         im.load()
         assert im.size==(n,n) and im.mode=="RGBA"
 v=payload(16,1)
-assert struct.unpack_from("<6I",v,40)==(0xfeef04bd,0x10000,0x10001,0x40000,0x10001,0x40000)
-for field,expected in (("FileVersion","1.1.5.0"), ("ProductVersion","1.1.5.0"),
+root="VS_VERSION_INFO\0".encode("utf-16le")
+assert struct.unpack_from("<3H",v)==(len(v),52,0) and v.startswith(root,6)
+fixed=(6+len(root)+3)&~3
+assert struct.unpack_from("<2I",v,fixed)==(0xfeef04bd,0x10000)
+for i,field in enumerate(("FileVersion","ProductVersion")):
+    ms,ls=struct.unpack_from("<2I",v,fixed+8+8*i)
+    numeric=".".join(map(str,(ms>>16,ms&65535,ls>>16,ls&65535)))
+    if numeric!=EXPECTED_VERSION:
+        raise SystemExit(f"VS_FIXEDFILEINFO {field} 数字版本 {numeric}，预期 {EXPECTED_VERSION}")
+for field,expected in (("FileVersion",EXPECTED_VERSION), ("ProductVersion",EXPECTED_VERSION),
                        ("OriginalFilename","HtmlToXls.exe")):
     key=(field+"\0").encode("utf-16le")
     offset=v.index(key)
@@ -80,9 +90,9 @@ for field,expected in (("FileVersion","1.1.5.0"), ("ProductVersion","1.1.5.0"),
     start=(offset+len(key)+3)&~3
     assert v[start:start+2*length].decode("utf-16le")==expected+"\0",field
 app=ET.fromstring(payload(24,1))
-assert app.find("{*}assemblyIdentity").get("version")=="1.1.5.0"
+assert app.find("{*}assemblyIdentity").get("version")==EXPECTED_VERSION
 assert app.find(".//{*}dpiAwareness").text.startswith("PerMonitorV2")
 assert any(a.get("name")=="Microsoft.Windows.Common-Controls" and a.get("version")=="6.0.0.0"
            for a in app.iterfind(".//{*}assemblyIdentity"))
 print("PASS objdump: pei-x86-64, Windows GUI,", ", ".join(sorted(dlls)))
-print("PASS PE 资源、v1.1.5 标题、文件/产品/清单版本 1.1.5.0、5 种图标、PerMonitorV2、Common Controls v6")
+print(f"PASS PE {title}，文件和产品的数字与字符串版本、清单均为 {EXPECTED_VERSION}，5 种图标、PerMonitorV2、Common Controls v6")

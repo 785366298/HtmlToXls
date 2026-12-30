@@ -199,6 +199,36 @@ static bool png_chunk_type(const Byte *type) {
     return true;
 }
 
+/* These four ancillary chunks are singletons before IDAT. The colour
+   information must also precede PLTE. Unknown ancillary data stays opaque. */
+static bool png_metadata(const Byte *type, size_t len, bool before_idat,
+                         unsigned palette, unsigned *seen) {
+    enum { PHYS=1, GAMMA=2, SRGB=4, CHRM=8 };
+    const Byte *data=type+4;
+    unsigned kind;
+    if (!memcmp(type,"pHYs",4)) {
+        kind=PHYS;
+        if (len!=9 || data[8]>1 || (data[0]&128) || (data[4]&128)) return false;
+    } else if (!memcmp(type,"gAMA",4)) {
+        kind=GAMMA;
+        if (len!=4 || !be32(data) || (data[0]&128)) return false;
+    } else if (!memcmp(type,"sRGB",4)) {
+        kind=SRGB;
+        if (len!=1 || data[0]>3) return false;
+    } else if (!memcmp(type,"cHRM",4)) {
+        kind=CHRM;
+        if (len!=32) return false;
+        /* Four (x,y) pairs scaled by 100000, with z = 1 - x - y. */
+        for (unsigned i=0;i<32;i+=8) {
+            uint32_t x=be32(data+i), y=be32(data+i+4);
+            if (x>100000 || y>100000-x) return false;
+        }
+    } else return true;
+    if (!before_idat || (palette && kind!=PHYS) || (*seen&kind)) return false;
+    *seen|=kind;
+    return true;
+}
+
 static ImageStatus png_info(Book *b, Media *m) {
     const Byte *p=m->data;
     size_t n=m->size;
@@ -212,7 +242,7 @@ static ImageStatus png_info(Book *b, Media *m) {
         p[26] || p[27] || p[28]>1) return BAD;
     static const Byte channels[]={1,0,3,1,2,0,4};
     size_t packed=0;
-    unsigned palette=0;
+    unsigned palette=0, metadata=0;
     enum { BEFORE_IDAT, IN_IDAT, AFTER_IDAT } phase=BEFORE_IDAT;
     bool ended=false, transparency=false, ihdr=false;
     for (size_t at=8;at+12<=n;) {
@@ -249,7 +279,8 @@ static ImageStatus png_info(Book *b, Media *m) {
                     for (size_t k=0;k<len;k+=2)
                         if (be16(t+4+k)>=(1u<<depth)) return BAD;
                 }
-            } else if (at!=8 && (!(t[0]&32) || !memcmp(t,"acTL",4))) return UNSUPPORTED;
+            } else if (!(t[0]&32) || !memcmp(t,"acTL",4)) return UNSUPPORTED;
+            else if (!png_metadata(t,len,phase==BEFORE_IDAT,palette,&metadata)) return BAD;
         }
         at+=12+len;
     }
@@ -656,7 +687,7 @@ static ImageStatus gif_info(Book *b, Media *m) {
     const Byte *palette=p+at;
     at+=3*colors;
     unsigned transparent=256;
-    bool frame=false;
+    bool frame=false, pending_control=false;
     size_t stride=1+4*m->width, raw=stride*m->height;
     if (raw+63+5*((raw+65534)/65535)>MAX_FILE) return LIMIT;
     Byte *rgba=calloc(raw,1);
@@ -665,20 +696,26 @@ static ImageStatus gif_info(Book *b, Media *m) {
     while (at<n) {
         unsigned tag=p[at++];
         if (tag==0x3b) {
-            if (frame && at==n) status=gif_png(m,rgba,raw);
+            if (frame && !pending_control && at==n) status=gif_png(m,rgba,raw);
             break;
         }
         if (tag==0x21 && at<n) {
             unsigned label=p[at++];
             if (label==0xf9) {
-                if (n-at<6 || p[at]!=4 || p[at+5]) break;
+                if (pending_control || n-at<6 || p[at]!=4 || p[at+5]) break;
+                pending_control=true;
                 transparent=(p[at+1]&1) ? p[at+4] : 256;
+            } else if (label==0x01) {
+                /* Plain text consumes a GCE. Comments and applications do not. */
+                pending_control=false;
+                transparent=256;
             }
             if (!blocks(p,n,&at,NULL,NULL)) break;
             continue;
         }
         if (tag!=0x2c || at+9>n) break;
         if (frame) { status=UNSUPPORTED; break; }
+        pending_control=false;
         unsigned left=le16(p+at), top=le16(p+at+2), w=le16(p+at+4), h=le16(p+at+6);
         unsigned packed=p[at+8]; at+=9;
         if (!w || !h || left+w>m->width || top+h>m->height) break;

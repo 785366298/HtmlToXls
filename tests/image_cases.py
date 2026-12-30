@@ -154,6 +154,32 @@ def png_chunks():
     return good,bad
 
 
+def png_ancillary():
+    # M16. The same one-pixel red raster, including valid CRCs on bad metadata.
+    start=b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",1,1,8,6,0,0,0))
+    palette=chunk(b"PLTE",b"\xff\0\0")
+    raster=chunk(b"IDAT",zlib.compress(bytes.fromhex("00ff0000ff")))
+    end=chunk(b"IEND",b"")
+    gamma=struct.pack(">I",45455)
+    density=struct.pack(">IIB",100,100,1)
+    chroma=struct.pack(">8I",31270,32900,64000,33000,30000,60000,15000,6000)
+    good,bad=[],[]
+    for tag,value,invalid in (
+            (b"gAMA",gamma,[bytes(4),b"\x80\0\0\0"]),
+            (b"sRGB",b"\0",[b"\x04"]),
+            (b"pHYs",density,[b"FAKE",density[:-1]+b"\2",b"\xff"+density[1:]]),
+            (b"cHRM",chroma,[b"FAKE",struct.pack(">II",60000,50000)+chroma[8:]])):
+        block=chunk(tag,value)
+        good.append(start+block+raster+end)
+        bad.extend(start+chunk(tag,v)+raster+end for v in [value[:-1],value+b"\0",*invalid])
+        bad.extend([start+block*2+raster+end,start+raster+block+end])
+        (good if tag==b"pHYs" else bad).append(start+palette+block+raster+end)
+    good.extend([start+chunk(b"sRGB",b"\3")+raster+end,
+                 start+chunk(b"cHRM",chroma)+chunk(b"gAMA",gamma)+chunk(b"sRGB",b"\0")+
+                 palette+chunk(b"pHYs",density[:-1]+b"\0")+raster+end])
+    return good,bad
+
+
 def indexed_png(depth, entries, interlace, filt, raster):
     height,width=len(raster),len(raster[0])
     ihdr=struct.pack(">IIBBBBB",width,height,depth,3,0,0,interlace)

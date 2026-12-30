@@ -461,10 +461,11 @@ def jpeg_scans(create):
 
 
 def codec_boundaries(create):
-    from image_cases import jpeg_boundaries, jpeg_tables, palette_boundaries, png_chunks
+    from image_cases import jpeg_boundaries, jpeg_tables, palette_boundaries, png_chunks, png_ancillary
     for name,kind,fixtures in (("jpeg-blocks","jpeg",jpeg_boundaries),
                                 ("jpeg-tables","jpeg",jpeg_tables),
                                 ("png-chunks","png",png_chunks),
+                                ("png-ancillary","png",png_ancillary),
                                 ("png-indices","png",palette_boundaries)):
         good,bad=fixtures()
         for raw in good:
@@ -483,7 +484,7 @@ def codec_boundaries(create):
         print(f"PASS {name}，{n} 张有效图的原始字节与 OBJ，{m} 张异常图均占位并计损坏")
 
 
-def v115_media_regressions(create):
+def media_structure(create):
     """M13, M14 and L9 fixed fixtures with explicit status/count checks."""
     from image_cases import chunk
     png=base64.b64decode(
@@ -503,11 +504,33 @@ def v115_media_regressions(create):
     good=4
     bad=len(raws)-good
     grid=[[""]*good+["[图片: FAKE]"]*bad]
-    path=create("v115-media-regressions",html,[("Table1",grid,[])],
-               f"{good} 张图片已嵌入（{good} 份媒体），{bad} 张图片未嵌入"
-               f"（损坏 {bad}，不支持 0，外部 0，超限 0）")
-    print("PASS v1.1.5 PNG 非法块名/重复 IHDR、GIF 结束码尾随数据和正常 GIF 回归")
-    return path
+    create("media-structure",html,[("Table1",grid,[])],
+           f"{good} 张图片已嵌入（{good} 份媒体），{bad} 张图片未嵌入"
+           f"（损坏 {bad}，不支持 0，外部 0，超限 0）")
+    print("PASS PNG 非法块名/重复 IHDR、GIF 结束码尾随数据和正常 GIF 回归")
+
+
+def gif_controls(create):
+    # M17. The control applies to the next rendering block, even across a comment.
+    gif=base64.b64decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAkQBADs=")
+    header,frame=gif[:19],gif[19:-1]
+    opaque=bytes.fromhex("21 f9 04 00 00 00 00 00")
+    clear=bytes.fromhex("21 f9 04 01 00 00 00 00")
+    comment=b"\x21\xfe\x04FAKE\0"
+    good=[opaque,clear,clear+comment]
+    bad=[opaque+clear,clear+opaque,clear+comment+opaque,opaque*2]
+    blocks=[prefix+frame for prefix in good+bad]+[frame+clear,clear+frame+opaque+frame]
+    html="<table>"+"".join("<tr><td>A"+img(header+b+b";","gif")+"B" for b in blocks)+"</table>"
+    grid=[["AB"]]*3+[["A[图片: FAKE]B"]]*6
+    path=create("gif-controls",html,[("Table1",grid,[])],
+                "3 张图片已嵌入（2 份媒体），6 张图片未嵌入（损坏 5，不支持 1，外部 0，超限 0）")
+    assert [a[3] for _,a in native_shapes(path)[1]]==[0,1,2]
+    group,_=drawing_group(list(records(workbook(path))))
+    for (_,fmt,data),alpha,refs in zip(children(group[1][2]),[255,0],[1,2],strict=True):
+        (kind,_,payload),=children(data[36:])
+        assert fmt==6 and kind==0xf01e and u32(data,24)==refs
+        assert pixels(payload[17:])==((1,1),bytes([0,0,0,alpha]))
+    print("PASS M17 GIF 单控制扩展透明度、注释、重复及悬空扩展占位、多帧分类和 OBJ")
 
 
 def images(expected, example, run, sample):
@@ -540,7 +563,8 @@ def images(expected, example, run, sample):
     merged=list(wide_pictures(create))
     scans,originals=jpeg_scans(create)
     codec_boundaries(create)
-    v115_media_regressions(create)
+    media_structure(create)
+    gif_controls(create)
     jpeg_matrix(example,run)
     wide=picture("PNG",(200,90),"orange")
     big=picture("PNG",(1184,400),"green")

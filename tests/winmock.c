@@ -41,7 +41,7 @@ static Control *child(HWND h) {
 HWND CreateWindowExW(DWORD ex,LPCWSTR type,LPCWSTR title,DWORD style,int x,int y,int w,int ht,
                      HWND parent,HMENU id,HINSTANCE inst,void *extra) {
     if (!parent) {
-        assert(eq(title,L"HtmlToXls v1.1.5") && (style&WS_CLIPCHILDREN));
+        assert(eq(title,L"HtmlToXls v1.1.6") && (style&WS_CLIPCHILDREN));
         assert(w==736 && ht==459 && dpi==96 && registered_proc==window_proc);
         client=(RECT){0,0,w-16,ht-39};
         assert(!registered_proc(window,WM_CREATE,0,0));
