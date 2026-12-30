@@ -1,0 +1,358 @@
+package core
+
+import (
+	"bytes"
+	"compress/zlib"
+	"encoding/binary"
+	"hash/crc32"
+	"io"
+	"unicode/utf8"
+)
+
+func inflate(d []byte, limit int) ([]byte, bool) {
+	src := bytes.NewReader(d)
+	z, e := zlib.NewReader(src)
+	if e != nil {
+		return nil, false
+	}
+	out, e := io.ReadAll(io.LimitReader(z, int64(limit)+1))
+	z.Close()
+	return out, e == nil && src.Len() == 0 && len(out) <= limit
+}
+func keyword(d []byte) ([]byte, bool) {
+	k, rest, ok := bytes.Cut(d, []byte{0})
+	if !ok || len(k) == 0 || len(k) > 79 || k[0] == 32 || k[len(k)-1] == 32 || bytes.Contains(k, []byte("  ")) {
+		return nil, false
+	}
+	for _, v := range k {
+		if v < 32 || v >= 127 && v < 161 {
+			return nil, false
+		}
+	}
+	return rest, true
+}
+func exifOK(d []byte) bool {
+	if len(d) < 14 {
+		return false
+	}
+	var order binary.ByteOrder
+	switch string(d[:2]) {
+	case "II":
+		order = le
+	case "MM":
+		order = be
+	default:
+		return false
+	}
+	if order.Uint16(d[2:]) != 42 {
+		return false
+	}
+	offset := func(at int) int { return int(order.Uint32(d[at:])) }
+	queue := []int{offset(4)}
+	seen := map[int]bool{}
+	sizes := [...]int{0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8, 4}
+	remaining := len(d) / 12
+	for len(queue) > 0 {
+		pos := queue[0]
+		queue = queue[1:]
+		if pos < 8 || pos%2 != 0 || pos+6 > len(d) || seen[pos] {
+			return false
+		}
+		seen[pos] = true
+		n := int(order.Uint16(d[pos:]))
+		remaining -= n
+		pos += 2
+		if n < 1 || remaining < 0 || pos+n*12+4 > len(d) {
+			return false
+		}
+		for j := 0; j < n; j++ {
+			tag, typ := order.Uint16(d[pos:]), int(order.Uint16(d[pos+2:]))
+			if typ == 0 || typ >= len(sizes) {
+				return false
+			}
+			count := offset(pos + 4)
+			size := count * sizes[typ]
+			if size > 4 && (offset(pos+8) < 8 || offset(pos+8)+size > len(d)) {
+				return false
+			}
+			if tag == 0x8769 || tag == 0x8825 || tag == 0xa005 {
+				if count != 1 || typ != 4 {
+					return false
+				}
+				queue = append(queue, offset(pos+8))
+			}
+			pos += 12
+		}
+		if next := offset(pos); next != 0 {
+			queue = append(queue, next)
+		}
+	}
+	return true
+}
+
+func checkPNG(d []byte) bool {
+	if len(d) < 45 || string(d[:8]) != "\x89PNG\r\n\x1a\n" {
+		return false
+	}
+	w, h := int(be.Uint32(d[16:])), int(be.Uint32(d[20:]))
+	depth, color := int(d[24]), int(d[25])
+	if w*h > perPixels || w == 0 || h == 0 || color > 6 || depth > 16 {
+		return false
+	}
+	seen := map[string]bool{}
+	pal := 0
+	ended := false
+	var stream []byte
+	budget := perBook
+	samples := func(b []byte, n int) bool {
+		if len(b) != n*2 {
+			return false
+		}
+		for i := 0; i < n; i++ {
+			if int(be.Uint16(b[2*i:])) >= 1<<depth {
+				return false
+			}
+		}
+		return true
+	}
+	for pos := 8; pos+12 <= len(d); {
+		size := int(be.Uint32(d[pos:]))
+		end := pos + 8 + size
+		if end+4 > len(d) || crc32.ChecksumIEEE(d[pos+4:end]) != be.Uint32(d[end:]) {
+			return false
+		}
+		name := string(d[pos+4 : pos+8])
+		b := d[pos+8 : end]
+		for j := range 4 {
+			if !letter(name[j]) {
+				return false
+			}
+		}
+		idat := seen["IDAT"]
+		if name != "IDAT" && idat {
+			ended = true
+		}
+		if pos == 8 && name != "IHDR" {
+			return false
+		}
+		switch name {
+		case "IHDR", "PLTE", "tRNS", "bKGD", "hIST", "pHYs", "gAMA", "sRGB", "cHRM", "sBIT", "tIME", "iCCP", "eXIf":
+			if seen[name] || idat && name != "tIME" && name != "eXIf" {
+				return false
+			}
+		}
+		if pal > 0 && (name == "cHRM" || name == "sBIT" || name == "gAMA" || name == "sRGB" || name == "iCCP") {
+			return false
+		}
+		seen[name] = true
+		switch name {
+		case "IHDR":
+			if size != 13 {
+				return false
+			}
+		case "PLTE":
+			if color == 0 || color == 4 || size < 3 || size > 768 || size%3 != 0 || seen["tRNS"] || seen["bKGD"] {
+				return false
+			}
+			pal = size / 3
+			if color == 3 && pal > 1<<depth {
+				return false
+			}
+		case "IDAT":
+			if ended || color == 3 && pal == 0 {
+				return false
+			}
+			if color == 3 {
+				stream = append(stream, b...)
+			}
+		case "IEND":
+			return size == 0 && idat && end+4 == len(d) && (color != 3 || indicesOK(stream, w, h, depth, pal, d[28] == 1))
+		case "tRNS", "bKGD":
+			if color >= 4 && name == "tRNS" {
+				return false
+			}
+			switch color {
+			case 0, 4:
+				if !samples(b, 1) {
+					return false
+				}
+			case 2, 6:
+				if !samples(b, 3) {
+					return false
+				}
+			case 3:
+				if name == "tRNS" {
+					if size == 0 || size > pal {
+						return false
+					}
+				} else if size != 1 || int(b[0]) >= pal {
+					return false
+				}
+			}
+		case "hIST":
+			if pal == 0 || size != pal*2 {
+				return false
+			}
+		case "sBIT":
+			if size != [...]int{1, 0, 3, 3, 2, 0, 4}[color] {
+				return false
+			}
+			for _, v := range b {
+				if v == 0 || color == 3 && v > 8 || color != 3 && int(v) > depth {
+					return false
+				}
+			}
+		case "pHYs":
+			if size != 9 || b[8] > 1 {
+				return false
+			}
+		case "gAMA":
+			if size != 4 || be.Uint32(b) == 0 {
+				return false
+			}
+		case "sRGB":
+			if size != 1 || b[0] > 3 || seen["iCCP"] {
+				return false
+			}
+		case "cHRM":
+			if size != 32 {
+				return false
+			}
+			for i := 0; i < 32; i += 8 {
+				if int(be.Uint32(b[i:]))+int(be.Uint32(b[i+4:])) > 100000 {
+					return false
+				}
+			}
+		case "tIME":
+			if size != 7 || b[2] < 1 || b[2] > 12 || b[3] < 1 || b[3] > 31 || b[4] > 23 || b[5] > 59 || b[6] > 60 {
+				return false
+			}
+		case "eXIf":
+			if !exifOK(b) {
+				return false
+			}
+		case "sPLT", "iCCP", "tEXt", "zTXt", "iTXt":
+			rest, ok := keyword(b)
+			if !ok {
+				return false
+			}
+			compressed := false
+			switch name {
+			case "sPLT":
+				if idat || len(rest) < 2 || rest[0] != 8 && rest[0] != 16 || (len(rest)-1)%(int(rest[0])/2+2) != 0 {
+					return false
+				}
+			case "zTXt", "iCCP":
+				if len(rest) < 2 || rest[0] != 0 || name == "iCCP" && seen["sRGB"] {
+					return false
+				}
+				compressed = true
+				rest = rest[1:]
+			case "iTXt":
+				if len(rest) < 4 || rest[0] > 1 || rest[1] != 0 {
+					return false
+				}
+				compressed = rest[0] == 1
+				_, rest, ok = bytes.Cut(rest[2:], []byte{0})
+				if !ok {
+					return false
+				}
+				var title []byte
+				title, rest, ok = bytes.Cut(rest, []byte{0})
+				if !ok || !utf8.Valid(title) {
+					return false
+				}
+			}
+			if compressed {
+				rest, ok = inflate(rest, budget)
+				if !ok {
+					return false
+				}
+				budget -= len(rest)
+			}
+			if name == "iCCP" {
+				if len(rest) < 128 || int(be.Uint32(rest)) != len(rest) || string(rest[36:40]) != "acsp" {
+					return false
+				}
+			} else if bytes.IndexByte(rest, 0) >= 0 || name == "iTXt" && !utf8.Valid(rest) {
+				return false
+			}
+		default:
+			if name[0] < 'a' {
+				return false
+			}
+		}
+		pos = end + 4
+	}
+	return false
+}
+
+func magnitude(n int) int {
+	if n < 0 {
+		return -n
+	}
+	return n
+}
+func paeth(a, b, c int) int {
+	pa, pb, pc := magnitude(b-c), magnitude(a-c), magnitude(a+b-2*c)
+	if pa <= pb && pa <= pc {
+		return a
+	}
+	if pb <= pc {
+		return b
+	}
+	return c
+}
+func indicesOK(stream []byte, w, h, depth, pal int, interlace bool) bool {
+	passes := [][4]int{{0, 0, 1, 1}}
+	if interlace {
+		passes = [][4]int{{0, 0, 8, 8}, {4, 0, 8, 8}, {0, 4, 4, 8}, {2, 0, 4, 4}, {0, 2, 2, 4}, {1, 0, 2, 2}, {0, 1, 1, 2}}
+	}
+	raw, ok := inflate(stream, 3*w*h+32)
+	if !ok {
+		return false
+	}
+	for _, p := range passes {
+		width := (w - p[0] + p[2] - 1) / p[2]
+		if width <= 0 || p[1] >= h {
+			continue
+		}
+		n := (width*depth + 7) / 8
+		prev := make([]byte, n)
+		for y := p[1]; y < h; y += p[3] {
+			if len(raw) < n+1 {
+				return false
+			}
+			filter, row := raw[0], raw[1:n+1]
+			raw = raw[n+1:]
+			for j := range row {
+				a, b, c := 0, int(prev[j]), 0
+				if j > 0 {
+					a = int(row[j-1])
+					c = int(prev[j-1])
+				}
+				switch filter {
+				case 0:
+				case 1:
+					row[j] += byte(a)
+				case 2:
+					row[j] += byte(b)
+				case 3:
+					row[j] += byte((a + b) / 2)
+				case 4:
+					row[j] += byte(paeth(a, b, c))
+				default:
+					return false
+				}
+			}
+			for x := 0; x < width; x++ {
+				bit := x * depth
+				if int(row[bit/8]>>(8-depth-bit%8))&((1<<depth)-1) >= pal {
+					return false
+				}
+			}
+			prev = row
+		}
+	}
+	return len(raw) == 0
+}

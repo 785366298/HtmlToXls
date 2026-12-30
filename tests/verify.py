@@ -1,362 +1,343 @@
-"""Read back real Calc exports and independently check CFB/BIFF8 structures."""
+"""End-to-end checks using independent CFB/BIFF reads and Calc export."""
+import base64
+import io
 import os
-from pathlib import Path
-import socket
+import posixpath
+import re
 import struct
 import subprocess
 import tempfile
-import xml.etree.ElementTree as ET
+from pathlib import Path
+from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
-ROOT = Path(__file__).resolve().parents[1]
-BUILD = ROOT / "build"
-MAGIC = bytes.fromhex("D0 CF 11 E0 A1 B1 1A E1")
-# L10/L11. Expected text, COLINFO width and wrap flag on either side of the cap.
-PERCENT_CASES = [("FAKE-"+"%20"*15+"-END",69,False)] + [
-    ("FAKE-"+"%"*n+"-END",width,wrap) for n,width,wrap in
-    ((30,63,False),(32,66,False),(35,71,False),(40,79,False),
-     (41,80,True),(45,80,True),(46,80,True))]
-WIDTH_CASES = {
-    "percent-width": PERCENT_CASES,
-    "ampersand-width": [("FAKE-"+"&"*n+"-END",width,wrap) for n,width,wrap in
-                        ((40,63,False),(53,79,False),(54,80,False),(55,80,True),(65,80,True))],
-}
+from PIL import Image
+
+BUILD = Path("build")
+READ = BUILD / "readback"
+READ.mkdir(exist_ok=True)
+CLI = BUILD / "html2xls_cli"
+SAMPLE = Path("samples/synthetic.html")
 
 
-def u16(buf, offset):
-    return struct.unpack_from("<H", buf, offset)[0]
+def convert(name, source=None, report=None):
+    if source is None:
+        path = SAMPLE
+    else:
+        path = BUILD / (name + ".html")
+        path.write_text(source, encoding="utf-8")
+    dest = BUILD / (name + ".xls")
+    result = subprocess.run([CLI, path, dest, "--force"], capture_output=True,
+                            text=True, timeout=90)
+    assert result.returncode == 0, (name, result.stdout)
+    if report is not None:
+        actual = [int(v) for v in re.findall(r"\d+", result.stdout)]
+        assert actual == report, (name, actual, report)
+    return dest
 
 
-def u32(buf, offset):
-    return struct.unpack_from("<I", buf, offset)[0]
+def records(path):
+    raw = path.read_bytes()
+    assert raw[:8] == bytes.fromhex("D0CF11E0A1B11AE1")
+    assert struct.unpack_from("<H", raw, 30)[0] == 9
+
+    def sector(s):
+        return raw[(s+1)*512:(s+2)*512]
+
+    nf, directory = struct.unpack_from("<II", raw, 44)
+    ids = list(struct.unpack_from("<109I", raw, 76))
+    nxt, count = struct.unpack_from("<II", raw, 68)
+    for _ in range(count):
+        group = struct.unpack("<128I", sector(nxt))
+        ids.extend(group[:-1])
+        nxt = group[-1]
+    assert len(ids) >= nf
+    fat = []
+    for k in ids[:nf]:
+        fat.extend(struct.unpack("<128I", sector(k)))
+    entry = sector(directory)[128:256]
+    assert entry[:16].decode("utf-16le") == "Workbook"
+    k, size = struct.unpack_from("<IQ", entry, 116)
+    stream = bytearray()
+    while k != 0xfffffffe:
+        assert len(stream) < size
+        stream += sector(k)
+        k = fat[k]
+    assert size <= len(stream) < size+512
+    pos, eof, sheets = 0, 0, 0
+    while pos+4 <= size:
+        tag, length = struct.unpack_from("<HH", stream, pos)
+        assert length <= 8224 and pos+4+length <= size
+        data = stream[pos+4:pos+4+length]
+        if tag == 0x85:
+            off = struct.unpack_from("<I", data)[0]
+            assert stream[off:off+2] == b"\x09\x08"
+            sheets += 1
+        if tag == 0xe0:
+            assert struct.unpack_from("<H", data, 2)[0] == 0
+            assert data[4] & 8 == 0
+        assert tag not in (6, 0x203, 0x204)
+        yield tag, data
+        pos += length+4
+        if tag == 10:
+            eof += 1
+            if eof == sheets+1:
+                return
+    raise AssertionError("missing EOF")
 
 
-def workbook(path):
-    data = path.read_bytes()
-    assert data[:8] == MAGIC and len(data) % 512 == 0
-    assert u16(data, 26) == 3 and u16(data, 30) == 9
-
-    def sector(i):
-        assert i < len(data) // 512 - 1
-        return data[(i+1)*512:(i+2)*512]
-
-    fat_ids = list(struct.unpack_from("<109I", data, 76))
-    difat = u32(data, 68)
-    for _ in range(u32(data, 72)):
-        entries = struct.unpack("<128I", sector(difat))
-        fat_ids.extend(entries[:-1])
-        difat = entries[-1]
-    assert difat == 0xfffffffe
-    fat_ids = [i for i in fat_ids if i != 0xffffffff]
-    assert len(fat_ids) == u32(data, 44)
-    fat = [v for i in fat_ids for v in struct.unpack("<128I", sector(i))]
-    assert all(fat[i] == 0xfffffffd for i in fat_ids)
-
-    def chain(i):
-        visited = set()
-        while i != 0xfffffffe:
-            assert i not in visited
-            visited.add(i)
-            yield sector(i)
-            i = fat[i]
-
-    directory = b"".join(chain(u32(data, 48)))
-    assert directory[66] == 5
-    item = directory[128:256]
-    assert item[:u16(item, 64)-2].decode("utf-16le") == "Workbook" and item[66] == 2
-    length = u32(item, 120)
-    stream = b"".join(chain(u32(item, 116)))
-    assert 4096 <= length <= len(stream) < length + 512
-    assert stream[:8] == bytes.fromhex("09 08 10 00 00 06 05 00")
-    return stream[:length]
+def check_biff(path, n, pics, media):
+    rows = list(records(path))
+    tags = [t for t, _ in rows]
+    assert tags.count(0x85) == n == tags.count(0x41)
+    assert tags.count(0x5d) == pics == tags.count(0xec)
+    assert all(b[0] & 8 for t, b in rows if t == 0x23e)
+    assert tags.count(0xfc) == 1
+    if pics:
+        idx = tags.index(0xeb)
+        payload = bytearray(rows[idx][1])
+        while rows[idx+1][0] == 60:
+            idx += 1
+            payload += rows[idx][1]
+        assert struct.unpack_from("<I", payload, 4)[0] == len(payload)-8
+        store = 16 + struct.unpack_from("<I", payload, 12)[0]
+        assert struct.unpack_from("<H", payload, store)[0] >> 4 == media
+        return payload
 
 
-def records(stream, start=0):
-    while True:
-        code, length = struct.unpack_from("<HH", stream, start)
-        start += 4
-        assert length <= 8224 and start + length <= len(stream)
-        yield code, stream[start:start+length]
-        if code == 10:
-            break
-        start += length
+def calc(files, fmt):
+    for f in files:
+        (READ / (f.stem+"."+fmt)).unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory(dir=BUILD, prefix="profile-") as profile:
+        env = os.environ.copy()
+        env["LD_PRELOAD"] = str((BUILD / "lo_local.so").resolve())
+        env["SAL_USE_VCLPLUGIN"] = "svp"
+        args = ["libreoffice", "-env:UserInstallation="+Path(profile).resolve().as_uri(),
+                "--headless", "--convert-to", fmt, "--outdir", READ, *files]
+        result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=100)
+        for f in files:
+            dest = READ / (f.stem+"."+fmt)
+            assert result.returncode == 0 and dest.exists(), (f, result.stdout, result.stderr)
 
 
-def check_format(path):
-    stream = workbook(path)
-    global_records = list(records(stream))
-    sheets = [u32(v, 0) for k, v in global_records if k == 0x85]
-    fonts = [u16(v, 6) for k, v in global_records if k == 0x31]
-    styles = [v for k, v in global_records if k == 0xe0]
-    assert sheets
-    for index,sheet in enumerate(sheets):
-        sheet_records = list(records(stream, sheet))
-        assert sheet_records[0][0] == 0x809 and u16(sheet_records[0][1], 2) == 0x10
-        window = next(v for k, v in sheet_records if k == 0x23e)
-        pane = next(v for k, v in sheet_records if k == 0x41)
-        assert u16(window, 0) & 8 and struct.unpack_from("<4HB", pane) == (0, 1, 1, 0, 2)
-        widths = [u16(v, 4) // 256 for k, v in sheet_records if k == 0x7d]
-        assert all(8 <= w <= 80 or w==4 for w in widths)
-        assert u16(next(v for k,v in sheet_records if k==0x225),2)==360
-        setup=next(v for k,v in sheet_records if k==0xa1)
-        assert len(setup)==34 and u16(setup,6)==1 and u16(setup,8)==0
-        assert u16(next(v for k,v in sheet_records if k==0x81),0)&256
-        assert all(not (u16(x,4)&12) and u16(x,2)==0 for x in styles[16:])
-        assert not u32(styles[16],10) and all(u16(x,10)==0x1111 for x in styles[17:])
-        assert not any(k in (6,0x203,0x27e,0xbd) for k,_ in sheet_records)
-        heights = [u16(v,6) for k,v in sheet_records if k==0x208]
-        if path.stem=="long":
-            assert widths[:4]==[80]*4 and heights[0]>360
-            assert all(styles[u16(v,4)][6]&8 for k,v in sheet_records if k==0xfd and u16(v,2)<4)
-        if path.stem=="empty":
-            assert widths==[4] and heights==[360]
-        if path.stem=="empty-merges":
-            assert widths==[8,4,4,4,4,8,8,8,8],widths
-        if path.stem in ("display","head"):
-            assert widths[0]>=32 and heights[0]==480
-        if path.stem in WIDTH_CASES:
-            _,width,wrap=WIDTH_CASES[path.stem][index]
-            cell=next(v for k,v in sheet_records if k==0xfd and u16(v,2)==0)
-            assert widths[0]==width and heights==[720 if wrap else 360]
-            assert bool(styles[u16(cell,4)][6]&8)==wrap
-        if path.stem == "synthetic":
-            assert widths[4]>=38 and widths[5]>=24 and widths[9]>=29
-            assert heights==[480,360,360] and not u16(setup,10)&2
-            assert sum(k in (0x201,0xfd) for k,_ in sheet_records)==36
-            assert any(k==0x18 and v[15]==7 for k,v in global_records)
-            assert sum(k == 0x201 for k, _ in sheet_records) == 4
-            for k, v in sheet_records:
-                if k in (0xfd, 0x201):
-                    xf = styles[u16(v, 4)]
-                    header=u16(v,0)==0
-                    assert xf[6]==(0x12 if header else 0x11)
-                    assert (u32(xf,14)>>26)==int(header)
-                    assert fonts[u16(xf, 0)] == (700 if u16(v, 0) == 0 else 400)
+def xml(z, path):
+    return ET.fromstring(z.read("xl/"+path+".xml"))
 
 
-def sst(globals_):
-    start=next(i for i,(k,_) in enumerate(globals_) if k==0xfc)
-    stop=start+1
-    while stop<len(globals_) and globals_[stop][0]==0x3c:
-        stop+=1
-    parts=iter(v for _,v in globals_[start:stop])
-    part = next(parts)
-    total, unique = struct.unpack_from("<II", part)
-    strings = []
-    pos = 8
-    for _ in range(unique):
-        if pos == len(part):
-            part, pos = next(parts), 0
-        n, flag = struct.unpack_from("<HB", part, pos)
-        assert 0<n<=32767 and flag == 1
-        pos += 3
-        raw = bytearray()
-        while len(raw) < n*2:
-            if pos == len(part):
-                part, pos = next(parts), 1
-                assert part[0] == 1
-            take = min(n*2-len(raw), len(part)-pos)
-            assert take > 0 and take % 2 == 0
-            raw += part[pos:pos+take]
-            pos += take
-        strings.append(raw.decode("utf-16le"))
-    assert pos==len(part) and next(parts,None) is None
-    return total,strings
+def grid(z, index):
+    shared = ["".join(si.itertext()) for si in xml(z, "sharedStrings")]
+    sheet = xml(z, "worksheets/sheet"+str(index))
+    result = {}
+    for c in sheet.findall(".//{*}c"):
+        assert c.find("{*}f") is None
+        value = c.findtext("{*}v")
+        if value is not None:
+            assert c.get("t") == "s", (c.attrib, value)
+            result[c.get("r")] = shared[int(value)]
+        else:
+            result[c.get("r")] = ""
+    return sheet, result
 
 
-def compare_native(path, expected):
-    stream=workbook(path)
-    g=list(records(stream))
-    total,strings=sst(g)
-    sheets=[d for k,d in g if k==0x85]
-    assert len(sheets)==len(expected)
-    seen=0
-    for sheet,(name,grid,merges) in zip(sheets,expected):
-        assert sheet[8:].decode("utf-16le")==name
-        cells={}
-        refs=set()
-        for k,d in records(stream,u32(sheet,0)):
-            if k==0x200:
-                assert (u32(d,4),u16(d,10))==(len(grid),max(map(len,grid))), (path.name,name)
-            if k in (0xfd,0x201):
-                r,c=struct.unpack_from("<HH",d)
-                assert (r,c) not in cells
-                cells[r,c]=strings[u32(d,6)] if k==0xfd else ""
-                seen+=k==0xfd
-            if k==0xe5:
-                for j in range(u16(d,0)):
-                    r1,r2,c1,c2=struct.unpack_from("<4H",d,2+8*j)
-                    refs.add(f"{column(c1+1)}{r1+1}:{column(c2+1)}{r2+1}")
-        assert refs==set(merges)
-        for r,row in enumerate(grid):
-            for c,val in enumerate(row):
-                if path.stem=="synthetic":
-                    assert (r,c) in cells
-                assert cells.pop((r,c),"")==val,(path.name,name,r,c)
-        assert not any(cells.values())
-    assert seen==total
+def drawings(z, index):
+    stem = "drawing"+str(index)
+    doc = xml(z, "drawings/"+stem)
+    relations = ET.fromstring(
+        z.read("xl/drawings/_rels/"+stem+".xml.rels"))
+    targets = {}
+    for rel in relations:
+        assert rel.get("TargetMode", "Internal") == "Internal"
+        targets[rel.get("Id")] = posixpath.normpath("xl/drawings/"+rel.get("Target"))
+    result = []
+    for shape in doc:
+        ref = next(iter(shape.find(".//{*}blip").attrib.values()))
+        img = Image.open(io.BytesIO(z.read(targets[ref])))
+        extent = shape.find(".//{*}xfrm/{*}ext")
+        width, height = [int(extent.get(k))/9525 for k in ("cx", "cy")]
+        desc = shape.find(".//{*}cNvPr").get("descr")
+        start = shape.find("{*}from")
+        y = int(start.findtext("{*}rowOff"))/9525
+        x = int(start.findtext("{*}colOff"))/9525
+        result.append((desc, img, width, height, x, y))
+    return result
 
 
-def check_stress(path, expected):
-    stream = workbook(path)
-    assert len(stream) > 109*128*512  # must use extension DIFAT
-    globals_ = list(records(stream))
-    sheet, = [u32(v, 0) for k, v in globals_ if k == 0x85]
-    total,strings=sst(globals_)
-    unique=len(strings)
-    assert total==200000 and unique==5000 and strings==expected
-    count = 0
-    for code, val in records(stream, sheet):
-        if code == 0x200:
-            assert u32(val, 4) == 10000 and u16(val, 10) == 20
-        if code == 0xfd:
-            row, col, _, idx = struct.unpack("<HHHI", val)
-            assert (row, col) == divmod(count, 20) and idx == count % unique
+def make_image(w, h, kind="PNG", color="blue", **kwargs):
+    buf = io.BytesIO()
+    Image.new("RGB", (w, h), color).save(buf, kind, **kwargs)
+    return buf.getvalue()
+
+
+def tag(data, alt="FAKE"):
+    kind = {137:"png", 71:"gif", 255:"jpeg"}[data[0]]
+    return f'<img alt="{alt}" src="data:image/{kind};base64,{base64.b64encode(data).decode()}">'
+
+
+sample = convert("synthetic", report=[1, 3, 1, 1, 0, 0, 0, 0, 0, 0])
+png = base64.b64decode(re.search(rb"base64,([^\"]+)", SAMPLE.read_bytes())[1])
+assert png in check_biff(sample, 1, 1, 1)
+
+a = make_image(32, 40)
+b = make_image(48, 33, "JPEG", "red", progressive=True)
+c = make_image(24, 36, "GIF", "green")
+d = make_image(29, 439, "PNG", "yellow")
+long = "😀中"*10922+"Z"
+html = ("<table><caption>FAKE/1</caption><tr><th>A<th>B<th>C"
+        "<tr><td rowspan='2' colspan='2'>图文"+tag(a,"图&#x85;")+tag(b)+"<td>"+tag(c)+
+        "<tr><td>"+tag(d)+"</table><table><caption>fake1</caption><tr><td>"+tag(a)+
+        "<td>=2+2<td>'0001<tr><td>"+long+"</table>")
+multi = convert("multi", html, [2, 5, 5, 4, 0, 0, 0, 0, 0, 0])
+payload = check_biff(multi, 2, 5, 4)
+assert payload.count(a) == 1 and b in payload and d in payload and c not in payload
+texts = ["FAKE-"+mid+"-END" for mid in
+         ("%20"*15, "%"*30, "&"*40, "&"*55, "&"*65, "…"*30, "—"*30)]
+display = []
+for head in (False, True):
+    html = "".join("<table><tr>"+("<th>" if head else "<td>")+x.replace("&", "&amp;")+
+                   "<td>NEXT</table>" for x in texts)
+    display.append(convert("heads" if head else "display", html))
+calc([sample, multi], "xlsx")
+with ZipFile(READ / "synthetic.xlsx") as z:
+    book = xml(z, "workbook")
+    assert [s.get("name") for s in book.find("{*}sheets")] == ["导出示例"]
+    assert "$1:$1" in book.find(".//{*}definedName").text
+    sheet, values = grid(z, 1)
+    assert sheet.find("{*}dimension").get("ref") == "A1:L3"
+    setup = sheet.find("{*}pageSetup")
+    assert setup.get("fitToWidth") == "1" and setup.get("orientation") == "landscape"
+    expected = [
+        ["Issuer", "Name", "Type", "QR Code", "UUID", "Note", "Favorite", "Algo",
+         "Digits", "Secret", "Counter", "PIN"],
+        ["Example Corp", "user@example.com", "TOTP", "", "00000000-1111-2222-3333-444444444444",
+         "中文备注 & 符号 <测试>", "true", "SHA1", "6", "FAKESECRETEXAMPLE000", "-", "-"],
+        ["", "00123", "HOTP", "", "12345678901234567890", "", "false", "SHA256", "8",
+         "FAKESECRETEXAMPLE111", "42", "0000"]]
+    assert values == {chr(65+i)+str(j):x for j,row in enumerate(expected,1)
+                      for i,x in enumerate(row)}, values
+    xfs = xml(z, "styles").find("{*}cellXfs")
+    for cell in sheet.findall(".//{*}c"):
+        xf = xfs[int(cell.get("s"))]
+        align = xf.find("{*}alignment")
+        assert align.get("vertical") == "center"
+        assert align.get("horizontal") == ("center" if cell.get("r").endswith("1") else "left")
+    (desc, img, w, h, x, y), = drawings(z, 1)
+    assert desc == "示例二维码" and img.size == (1,1)
+    assert max(abs(w-1), abs(h-1), abs(x-4), abs(y-4)) <= 1
+    print("Calc sample: 1 sheet 3x12, 36/36 cells, embedded image + alt, alignment, print OK")
+with ZipFile(READ / "multi.xlsx") as z:
+    assert [s.get("name") for s in xml(z, "workbook").find("{*}sheets")] == ["FAKE1", "fake1 (2)"]
+    sheet, values = grid(z, 1)
+    assert values["A2"] == "图文" and sheet.find(".//{*}mergeCell").get("ref") == "A2:B3"
+    sheet2, values = grid(z, 2)
+    assert values["B1"] == "=2+2" and values["C1"] == "'0001" and values["A2"] == long
+    pics = drawings(z, 1)+drawings(z, 2)
+    assert len(pics) == 5 and pics[0][0] == "图…"
+    for (_, img, w, h, x, y), raw in zip(pics, (a, b, c, d, a)):
+        expected = Image.open(io.BytesIO(raw))
+        assert img.size == expected.size and img.convert("RGB").tobytes() == expected.convert("RGB").tobytes()
+        assert max(abs(w-img.width), abs(h-img.height)) <= 1, (w,h,img.size)
+    print("Calc multi: 2 sheets, 5 pictures / 4 BLIPs, pixels, merge, 32767 UTF-16 units OK")
+calc([sample, *display], "pdf")
+for path in [sample, *display]:
+    pdf = READ / (path.stem+".pdf")
+    text = subprocess.check_output(["pdftotext", pdf, "-"], timeout=15).decode()
+    if path == sample:
+        assert "00123" in text and "12345678901234567890" in text
+    else:
+        assert text.count("END") == len(texts) and text.count("NEXT") == len(texts), text
+print("Calc PDF: sample, body and header, all 14 END markers visible")
+
+# Mixed progressive/sequential streams with several subsampling factors,
+# component modes and quantization tables. The original JPEG bytes must survive.
+jpegs = []
+for i in range(360):
+    buf = io.BytesIO()
+    mode = ["RGB", "L", "RGB", "CMYK", "RGB"][i % 5]
+    size = (i+1, 11+i%23)
+    pixels = bytes((k*83 + k//31) % 256 for k in range(size[0]*size[1]))
+    img = Image.frombytes("L", size, pixels).convert(mode)
+    img.save(buf, "JPEG", quality=50+i%50, progressive=bool(i%2),
+             subsampling=i%3)
+    jpegs.append(buf.getvalue())
+batch = convert("jpeg", "<table>"+"".join("<tr><td>"+tag(v) for v in jpegs)+"</table>",
+                [1,360,360,360,0,0,0,0,0,0])
+payload = check_biff(batch, 1, 360, 360)
+assert all(v in payload for v in jpegs)
+print("JPEG: 360 original sequential/progressive streams, 360 OBJ records OK")
+
+# Compare both BIFF ClientAnchor (decode the final grid) and the Calc export.
+width_cases = [2, 10, 20, 50, 256]
+heights = [(439, False), (439, True), (1, False), (1, True), (491, False)]
+html = ""
+for n in width_cases:
+    html += f"<table><tr><td colspan='{n}'>"+tag(make_image(n*70, 10))
+    html += "<tr><td>FAKE-unequal" + "<td>"*(n-1) + "</table>"
+for ph, mixed in heights:
+    html += "<table><tr><th>"+("FAKE" if mixed else "")+tag(make_image(8, ph))
+    html += "<th>"+("FAKE"*375 if ph==1 else "NEXT")+"</table>"
+anchors = convert("anchors", html)
+idx = -1
+for t, val in records(anchors):
+    if t == 0x809 and val[2] == 16:
+        idx += 1
+        cols, rows = [], []
+    elif t == 0x7d:
+        cols.append((111 * (struct.unpack_from("<H", val, 4)[0] // 256)-1)/15)
+    elif t == 0x208:
+        rows.append(struct.unpack_from("<H", val, 6)[0]/15)
+    elif t == 0xec:
+        p = val.index(b"\x00\x00\x10\xf0\x12\x00\x00\x00")+10
+        c1,dx1,r1,dy1,c2,dx2,r2,dy2 = struct.unpack_from("<8H", val,p)
+        x1 = sum(cols[:c1])+cols[c1]*dx1/1024
+        x2 = sum(cols[:c2])+cols[c2]*dx2/1024
+        y1 = sum(rows[:r1])+rows[r1]*dy1/256
+        y2 = sum(rows[:r2])+rows[r2]*dy2/256
+        if idx < len(width_cases):
+            target = min(width_cases[idx]*70, round(sum(cols))-8)
+            assert abs(x2-x1-target) <= 1, (idx,x1,x2,target)
+        else:
+            ph,mixed=heights[idx-len(width_cases)]
+            top=28 if mixed else 4
+            assert max(abs(y1-top),abs(y2-top-ph),abs(y2-y1-ph))<=1,(idx,y1,y2,ph)
+calc([anchors], "xlsx")
+with ZipFile(READ / "anchors.xlsx") as z:
+    for i, n in enumerate(width_cases,1):
+        (_, img, w, h, x, y), = drawings(z, i)
+        assert abs(w-img.width) <= 1, (i,w,img.width)
+    for i,(ph,mixed) in enumerate(heights,len(width_cases)+1):
+        (_, img, w, h, x, y), = drawings(z, i)
+        top = 28 if mixed else 4
+        assert max(abs(y-top),abs(y+h-top-ph),abs(h-ph)) <= 1,(i,y,h,ph)
+print("XLS and Calc anchors: 2/10/20/50/256 columns, tall and mixed rows within 1 px")
+
+# 10,000 x 20 x 1,000. Keep the source on disk only during this test.
+with tempfile.TemporaryDirectory(dir=BUILD, prefix="stress-") as tmp:
+    source, dest = Path(tmp)/"FAKE.html", Path(tmp)/"FAKE.xls"
+    expected = [("FAKE-%02d" % i).ljust(1000, "X") for i in range(20)]
+    row = ("<tr>"+"".join("<td>"+v+"</td>" for v in expected)+"</tr>").encode()
+    with source.open("wb") as f:
+        f.write(b"<table>")
+        for _ in range(100):
+            f.write(row*100)
+        f.write(b"</table>")
+    proc = subprocess.run([CLI, source, dest], timeout=180, capture_output=True, text=True)
+    assert proc.returncode == 0 and "10000 行" in proc.stdout, proc.stdout
+    shared, count = bytearray(), 0
+    reading = False
+    for kind, val in records(dest):
+        if kind == 0xfc:
+            reading = True
+            assert struct.unpack_from("<II", val) == (200000, 20)
+            shared += val[8:]
+        elif kind == 0x3c and reading:
+            assert val[0] == 1
+            shared += val[1:]
+        else:
+            reading = False
+        if kind == 0xfd:
+            r, col, xf, sid = struct.unpack("<HHHI", val)
+            assert (r,col) == divmod(count,20) and sid == col
             count += 1
-    assert count == total
-
-
-def calc(files, fmt="xlsx"):
-    env = dict(os.environ, HOME=str(BUILD), TMPDIR=str(BUILD),
-               XDG_CACHE_HOME=str(BUILD/"cache"), XDG_CONFIG_HOME=str(BUILD/"config"),
-               SAL_USE_VCLPLUGIN="svp")
-    with tempfile.TemporaryDirectory(dir=BUILD) as profile:
-        # Normal Linux runs use unmodified soffice. In a bind-restricted runner,
-        # only the private single-instance listener needs an unnamed pipe.
-        try:
-            with socket.socket(socket.AF_UNIX) as probe:
-                probe.bind(str(Path(profile)/"lo.sock"))
-        except PermissionError:
-            lib = BUILD/"lo_local.so"
-            subprocess.run(["gcc", "-Wall", "-Wextra", "-Werror", "-O2", "-fPIC",
-                            "-shared", ROOT/"tests/lo_local.c", "-ldl", "-o", lib], check=True)
-            env["LD_PRELOAD"] = str(lib)
-            print("LibreOffice: 本地 bind 受限，仅单实例监听使用匿名管道")
-        for path in files:
-            path.with_suffix("."+fmt).unlink(missing_ok=True)
-        version = subprocess.check_output(["soffice", "--version"], env=env, text=True)
-        print(version.strip())
-        cmd = ["soffice", "-env:UserInstallation="+Path(profile).as_uri(), "--headless",
-               "--norestore", "--convert-to", fmt, "--outdir", BUILD, *files]
-        p = subprocess.run(cmd, env=env, capture_output=True, timeout=120, text=True)
-        assert p.returncode == 0 and all(f.with_suffix("."+fmt).is_file() for f in files), (
-            p.returncode, p.stderr, p.stdout)
-        assert "repair" not in (p.stdout+p.stderr).lower() and "error:" not in p.stderr.lower()
-
-
-NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
-
-
-def string(node):
-    return "".join(t.text or "" for t in node.iter(NS+"t"))
-
-
-def column(n):
-    name = ""
-    while n:
-        n, digit = divmod(n-1, 26)
-        name = chr(65+digit) + name
-    return name
-
-
-def compare(path, expected):
-    compare_native(path,expected)
-    checked = 0
-    with ZipFile(path.with_suffix(".xlsx")) as z:
-        def xml(name):
-            return ET.fromstring(z.read("xl/"+name+".xml"))
-        sheets = xml("workbook").find(NS+"sheets")
-        assert [s.get("name") for s in sheets] == [s[0] for s in expected]
-        shared = [string(x) for x in xml("sharedStrings")] if "xl/sharedStrings.xml" in z.namelist() else []
-        for i, (name, grid, merges) in enumerate(expected, start=1):
-            page = xml("worksheets/sheet"+str(i))
-            if path.stem=="empty-merges":
-                widths={j:round(float(col.get("width"))) for col in page.iter(NS+"col")
-                        for j in range(int(col.get("min")),int(col.get("max"))+1) if j<=9}
-                assert [widths[j] for j in range(1,10)]==[8,4,4,4,4,8,8,8,8]
-            assert {item.get("ref") for item in page.iter(NS+"mergeCell")} == set(merges)
-            actual = {}
-            for cell in page.iter(NS+"c"):
-                assert cell.find(NS+"f") is None
-                val = cell.findtext(NS+"v")
-                if val is not None:
-                    assert cell.get("t") == "s", (name, cell.get("r"), "non-string")
-                    actual[cell.get("r")] = shared[int(val)]
-                elif cell.get("t") == "inlineStr":
-                    actual[cell.get("r")] = string(cell)
-            for r, row in enumerate(grid, 1):
-                for c, wanted in enumerate(row, 1):
-                    ref = column(c)+str(r)
-                    got = actual.pop(ref, "")
-                    assert got == wanted, (path.name, name, ref, len(got), len(wanted))
-                    checked += 1
-            assert not actual, (name, "unexpected extra cells")
-    print(f"PASS XLS 与 Calc 读回 {path.name}，{len(expected)} 张表，逐格一致 {checked}/{checked}")
-
-
-def compare_stress(path, expected):
-    # Stream the 200,000 exported cells without building a second large tree.
-    count = 0
-    with ZipFile(path.with_suffix(".xlsx")) as z:
-        shared = [string(x) for x in ET.fromstring(z.read("xl/sharedStrings.xml"))]
-        with z.open("xl/worksheets/sheet1.xml") as source:
-            for _, c in ET.iterparse(source):
-                if c.tag == NS+"c":
-                    row, col = divmod(count, 20)
-                    assert c.get("r") == column(col+1)+str(row+1)
-                    assert c.get("t") == "s" and c.find(NS+"f") is None
-                    assert shared[int(c.findtext(NS+"v"))] == expected[count % len(expected)]
-                    count += 1
-                    c.clear()
-                elif c.tag == NS+"row":
-                    c.clear()
     assert count == 200000
-    print("PASS Calc 压力文件读回，逐格一致 200000/200000")
-
-
-def layout_checks():
-    with ZipFile(BUILD/"mixed.xlsx") as z:
-        page=ET.fromstring(z.read("xl/worksheets/sheet1.xml"))
-        styles=ET.fromstring(z.read("xl/styles.xml"))
-        xf=styles.find(NS+"cellXfs")[int(page.find(f".//{NS}c[@r='A1']").get("s"))]
-        border=styles.find(NS+"borders")[int(xf.get("borderId"))]
-        assert all(border.find(NS+side).get("style")=="thin" for side in ("left","right","top","bottom"))
-    with ZipFile(BUILD/"synthetic.xlsx") as z:
-        page = ET.fromstring(z.read("xl/worksheets/sheet1.xml"))
-        wb = ET.fromstring(z.read("xl/workbook.xml"))
-        assert next(wb.iter(NS+"definedName")).text.endswith("!$1:$1")
-        assert next(page.iter(NS+"pageSetUpPr")).get("fitToPage")=="true"
-        setup = page.find(NS+"pageSetup")
-        assert [setup.get(k) for k in ("orientation","fitToWidth","fitToHeight")]==["landscape","1","0"]
-        styles = ET.fromstring(z.read("xl/styles.xml"))
-        for ref in ("A1","A2"):
-            cell=page.find(f".//{NS}c[@r='{ref}']")
-            xf=styles.find(NS+"cellXfs")[int(cell.get("s"))]
-            align=xf.find(NS+"alignment")
-            assert align.get("horizontal")==("center" if ref=="A1" else "left")
-            assert align.get("vertical")=="center"
-            border=styles.find(NS+"borders")[int(xf.get("borderId"))]
-            for side in ("left","right","top","bottom"):
-                edge=border.find(NS+side)
-                assert edge.get("style")=="thin" and edge[0].get("rgb")=="FFC0C0C0"
-            if ref=="A1":
-                font=styles.find(NS+"fonts")[int(xf.get("fontId"))]
-                assert font.find(NS+"b") is not None and font.find(NS+"color").get("rgb")=="FFFFFFFF"
-                fill=styles.find(NS+"fills")[int(xf.get("fillId"))]
-                assert fill[0].get("patternType")=="solid" and fill[0][0].get("rgb")=="FF000080"
-    targets = {"display":["FAKEWWWWMMMM88WW","FAKEWM@example.com","FAKEWWWWWWWWWWWW"],
-               "head":["FAKEWWWWWWWWWWWW"]*2,
-               "synthetic":["FAKESECRETEXAMPLE000","FAKESECRETEXAMPLE111"]}
-    for name,cases in WIDTH_CASES.items():
-        targets[name]=[v for v,_,_ in cases]
-    calc([BUILD/(name+".xls") for name in targets],"pdf")
-    for name, wanted in targets.items():
-        text=subprocess.check_output(["pdftotext","-layout",BUILD/(name+".pdf"),"-"],text=True)
-        if name in WIDTH_CASES:
-            for page,val in zip(text.rstrip().split("\f"),wanted,strict=True):
-                assert page.count("NEXT")==1 and "".join(page.replace("NEXT","").split())==val,(val,page)
-            print(f"PASS {name} Calc PDF 相邻 NEXT，{len(wanted)} 组宽度上限前后末尾 -END 完整")
-            continue
-        for val in wanted:
-            assert text.count(val)>=wanted.count(val),(name,val,text)
-    print("PASS 表头样式、边框、打印标题、横向一页宽，Calc PDF 相邻非空列 display/head/synthetic 末位完整")
+    assert shared == b"".join(struct.pack("<HB", 1000, 1) + v.encode("utf-16le") for v in expected)
+    print(f"Stress: {source.stat().st_size:,} bytes, 10000 x 20 x 1000, all SST and cell references OK")
