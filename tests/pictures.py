@@ -461,11 +461,13 @@ def jpeg_scans(create):
 
 
 def codec_boundaries(create):
-    from image_cases import jpeg_boundaries, jpeg_tables, palette_boundaries, png_chunks, png_ancillary
+    from image_cases import (jpeg_boundaries, jpeg_tables, palette_boundaries, png_chunks,
+                             png_ancillary, png_metadata_cases)
     for name,kind,fixtures in (("jpeg-blocks","jpeg",jpeg_boundaries),
                                 ("jpeg-tables","jpeg",jpeg_tables),
                                 ("png-chunks","png",png_chunks),
                                 ("png-ancillary","png",png_ancillary),
+                                ("png-metadata","png",png_metadata_cases),
                                 ("png-indices","png",palette_boundaries)):
         good,bad=fixtures()
         for raw in good:
@@ -497,17 +499,20 @@ def media_structure(create):
     bad_digit=png[:-12]+chunk(b"f1Ke",b"FAKE")+png[-12:]
     bad_leading=png[:33]+chunk(b"9aKe",b"FAKE")+png[33:]
     bad_ihdr=png[:8]+png[8:33]+png[8:]
+    apng=(png[:33]+chunk(b"acTL",struct.pack(">II",1,0))+
+          chunk(b"fcTL",struct.pack(">5I2H2B",0,1,1,0,0,1,10,0,0))+png[33:])
     gif=base64.b64decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAkQBADs=")
     gif_extra=gif[:-5]+bytes.fromhex("0444014401003b")
     raws=[png,legal_pre,legal_post,gif,bad_punct,bad_digit,bad_leading,bad_ihdr,gif_extra]
-    html="<table><tr>"+"".join("<td>"+img(raw,"gif" if i in (3,8) else "png") for i,raw in enumerate(raws))+"</table>"
+    html=("<table><tr>"+"".join("<td>"+img(raw,"gif" if i in (3,8) else "png")
+                                for i,raw in enumerate(raws))+"<td>"+img(apng)+"</table>")
     good=4
     bad=len(raws)-good
-    grid=[[""]*good+["[图片: FAKE]"]*bad]
+    grid=[[""]*good+["[图片: FAKE]"]*(bad+1)]
     create("media-structure",html,[("Table1",grid,[])],
-           f"{good} 张图片已嵌入（{good} 份媒体），{bad} 张图片未嵌入"
-           f"（损坏 {bad}，不支持 0，外部 0，超限 0）")
-    print("PASS PNG 非法块名/重复 IHDR、GIF 结束码尾随数据和正常 GIF 回归")
+           f"{good} 张图片已嵌入（{good} 份媒体），{bad+1} 张图片未嵌入"
+           f"（损坏 {bad}，不支持 1，外部 0，超限 0）")
+    print("PASS PNG 非法块名/重复 IHDR、APNG 分类、GIF 结束码尾随数据和正常 GIF 回归")
 
 
 def gif_controls(create):
@@ -517,20 +522,36 @@ def gif_controls(create):
     opaque=bytes.fromhex("21 f9 04 00 00 00 00 00")
     clear=bytes.fromhex("21 f9 04 01 00 00 00 00")
     comment=b"\x21\xfe\x04FAKE\0"
-    good=[opaque,clear,clear+comment]
-    bad=[opaque+clear,clear+opaque,clear+comment+opaque,opaque*2]
-    blocks=[prefix+frame for prefix in good+bad]+[frame+clear,clear+frame+opaque+frame]
+    app=b"\x21\xff\x0bFAKEAPP1001\0"
+    text_header=bytes.fromhex("21 01 0c 0000 0000 0100 0100 01 01 01 00")
+    text=text_header+b"\x01F\x01A\0"
+    # Two global colours, four local colours. Ignore the index when disabled.
+    local=frame[:9]+b"\x81"+header[13:]+bytes(6)+frame[10:]
+    index2=clear[:-2]+b"\x02\0"
+    good=[opaque+frame,clear+frame,clear+comment+frame,clear+app+frame,
+          clear+text+opaque+frame,clear+text+frame,frame+clear+text,
+          index2+local,opaque[:-2]+b"\xff\0"+frame]
+    bad=[prefix+frame for prefix in (opaque+clear,clear+opaque,clear+comment+opaque,
+                                    opaque*2,clear+app+opaque)]
+    bad += [index2+frame,clear[:-2]+b"\xff\0"+frame,clear[:-2]+b"\x04\0"+local,
+            frame+clear,frame+clear+app,frame+clear+text_header[:-1],
+            frame+clear+text_header+b"\x03X",frame+clear+text[:-1]]
+    for size in (0,1,11,13):
+        broken=b"\x21\x01"+bytes([size])+(b"X"*size+b"\0" if size else b"")
+        bad += [clear+broken+opaque+frame,frame+clear+broken,broken+frame]
+    blocks=good+bad+[clear+frame+opaque+frame]
     html="<table>"+"".join("<tr><td>A"+img(header+b+b";","gif")+"B" for b in blocks)+"</table>"
-    grid=[["AB"]]*3+[["A[图片: FAKE]B"]]*6
+    n,m=len(good),len(bad)
+    grid=[["AB"]]*n+[["A[图片: FAKE]B"]]*(m+1)
     path=create("gif-controls",html,[("Table1",grid,[])],
-                "3 张图片已嵌入（2 份媒体），6 张图片未嵌入（损坏 5，不支持 1，外部 0，超限 0）")
-    assert [a[3] for _,a in native_shapes(path)[1]]==[0,1,2]
+                f"{n} 张图片已嵌入（2 份媒体），{m+1} 张图片未嵌入（损坏 {m}，不支持 1，外部 0，超限 0）")
+    assert [a[3] for _,a in native_shapes(path)[1]]==list(range(n))
     group,_=drawing_group(list(records(workbook(path))))
-    for (_,fmt,data),alpha,refs in zip(children(group[1][2]),[255,0],[1,2],strict=True):
+    for (_,fmt,data),alpha,refs in zip(children(group[1][2]),[255,0],[6,3],strict=True):
         (kind,_,payload),=children(data[36:])
         assert fmt==6 and kind==0xf01e and u32(data,24)==refs
         assert pixels(payload[17:])==((1,1),bytes([0,0,0,alpha]))
-    print("PASS M17 GIF 单控制扩展透明度、注释、重复及悬空扩展占位、多帧分类和 OBJ")
+    print(f"PASS M17 GIF 纯文本头与数据、注释及应用扩展、透明度及 OBJ，{n} 张有效、{m} 张损坏、1 张多帧")
 
 
 def images(expected, example, run, sample):

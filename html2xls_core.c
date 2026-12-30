@@ -41,8 +41,16 @@ static void *reserve(void *old, size_t *cap, size_t needed, size_t width) {
     return p;
 }
 
+/* HTML syntax excludes VT. Keep the wider whitespace set for cell text
+   and the leading/trailing ASCII space accepted in numeric spans. */
+static bool html_space(unsigned c) {
+    return c==' ' || c=='\t' || c=='\n' || c=='\f' || c=='\r';
+}
 static bool ascii_space(unsigned c) {
-    return c == 32 || (c >= 9 && c <= 13);
+    return html_space(c) || c=='\v';
+}
+static bool script_delimiter(unsigned c) {
+    return html_space(c) || c=='/' || c=='>';
 }
 static bool space(uint32_t c) {
     return ascii_space(c) || c == 0xa0 || c == 0x85 || c == 0x1680 ||
@@ -307,6 +315,7 @@ static unsigned width(const Text *t) {
         else if (c=='M' || c=='m') n+=17;
         else if (c=='%') n+=16; /* Arial 10: about 1.6 digits, including long runs. */
         else if (c=='w' || (c>='A' && c<='Z')) n+=14;
+        else if (c=='&') n+=12; /* Arial ampersand 667 units, digit 556. */
         else n+=10;
     }
     return n;
@@ -723,6 +732,11 @@ static bool name_codepoint(uint32_t c) {
            alpha(c) || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
            c == ':' || c == '.';
 }
+/* Once HTML whitespace is excluded, a control byte in an attribute name
+   or unquoted value could hide the next attribute (e.g. VT + colspan). */
+static bool invalid_attr_byte(Byte c) {
+    return c<32 || c==127 || c=='<' || c=='"' || c==39;
+}
 static bool read_tag(const Byte **position, const Byte *end, Tag *tag) {
     const Byte *p = *position+1;
     if (*p == '/') { tag->closing = true; ++p; }
@@ -734,10 +748,10 @@ static bool read_tag(const Byte **position, const Byte *end, Tag *tag) {
         p=next;
     }
     tag->name.end = p;
-    if (p < end && !ascii_space(*p) && *p != '>' && *p != '/') return false;
+    if (p < end && !html_space(*p) && *p != '>' && *p != '/') return false;
     if (tag->name.start == tag->name.end) return false;
     for (;;) {
-        while (p < end && ascii_space(*p)) ++p;
+        while (p < end && html_space(*p)) ++p;
         if (p == end) return false;
         if (*p == '>') { *position = p+1; return true; }
         if (*p == '/' && p+1 < end && p[1] == '>') {
@@ -746,17 +760,17 @@ static bool read_tag(const Byte **position, const Byte *end, Tag *tag) {
             return true;
         }
         const Byte *first = p;
-        while (p < end && !ascii_space(*p) && *p != '=' && *p != '>' && *p != '/') {
-            if (*p == '<' || *p == '"' || *p == 39) return false;
+        while (p < end && !html_space(*p) && *p != '=' && *p != '>' && *p != '/') {
+            if (invalid_attr_byte(*p)) return false;
             ++p;
         }
         if (first == p) return false;
         if (tag->closing) return false;
         Slice key = { first,p }, value = { p,p };
-        while (p < end && ascii_space(*p)) ++p;
+        while (p < end && html_space(*p)) ++p;
         if (p < end && *p == '=') {
             ++p;
-            while (p < end && ascii_space(*p)) ++p;
+            while (p < end && html_space(*p)) ++p;
             if (p == end || *p == '>') return false;
             if (*p == '"' || *p == 39) {
                 unsigned quote = *p++;
@@ -767,12 +781,12 @@ static bool read_tag(const Byte **position, const Byte *end, Tag *tag) {
                 }
                 if (p == end) return false;
                 value.end = p++;
-                if (p < end && !ascii_space(*p) && *p != '>' && *p != '/') return false;
+                if (p < end && !html_space(*p) && *p != '>' && *p != '/') return false;
             } else {
                 /* A slash belongs to an unquoted value until whitespace or '>'. */
                 value.start = p;
-                while (p < end && !ascii_space(*p) && *p != '>') {
-                    if (*p == '<' || *p == '"' || *p == 39) return false;
+                while (p < end && !html_space(*p) && *p != '>') {
+                    if (invalid_attr_byte(*p)) return false;
                     ++p;
                 }
                 value.end = p;
@@ -838,7 +852,7 @@ static bool raw_element(Book *b, const Byte **position, const Byte *end,
         if (state==ESCAPED && (size_t)(end-p)>=n+2 &&
             equal((Slice){p+1,p+1+n},"script")) {
             const Byte *q=p+1+n;
-            if (ascii_space(*q) || *q=='>' || *q=='/') {
+            if (script_delimiter(*q)) {
                 state=DOUBLE_ESCAPED;
                 p=q+1;
                 continue;
@@ -858,17 +872,19 @@ static bool raw_element(Book *b, const Byte **position, const Byte *end,
             size_t i=0;
             while (i<n && lower(p[i+2]) == lower(name.start[i])) ++i;
             const Byte *q=p+2+n, *next=q;
-            /* A longer name such as </script示> is literal raw text. Use
-               the same UTF-8 boundary as read_tag, even in escaped data. */
-            if (i==n && !name_codepoint(utf8(&next,end))) {
-                while (q<end && ascii_space(*q)) ++q;
-                /* Never scan past a malformed close such as </style/>. */
-                if (q==end || *q!='>') break;
-                if (state==DOUBLE_ESCAPED) {
+            /* In double-escaped data this is only a state transition. The
+               bytes after the delimiter are still script data. */
+            if (i==n && state==DOUBLE_ESCAPED) {
+                if (script_delimiter(*q)) {
                     state=ESCAPED;
                     p=q+1;
                     continue;
                 }
+            } else if (i==n && !name_codepoint(utf8(&next,end))) {
+                /* Longer names like </script示> stay literal. A genuine
+                   end tag may only have HTML whitespace before '>'. */
+                while (q<end && html_space(*q)) ++q;
+                if (q==end || *q!='>') break;
                 *body=(Slice){*position,p};
                 *position=q+1;
                 return true;
@@ -977,13 +993,13 @@ static bool parse(Parser *p, const Byte *cur, const Byte *end) {
             continue;
         }
         if (!p->sheet && !b->result->sheets && end-cur >= 15 &&
-            equal((Slice){cur,cur+9},"<!doctype") && ascii_space(cur[9])) {
+            equal((Slice){cur,cur+9},"<!doctype") && html_space(cur[9])) {
             cur += 10;
-            while (cur<end && ascii_space(*cur)) ++cur;
+            while (cur<end && html_space(*cur)) ++cur;
             if (end-cur < 5 || !equal((Slice){cur,cur+4},"html"))
                 return fail(b,"仅支持 HTML 文档类型");
             cur += 4;
-            while (cur<end && ascii_space(*cur)) ++cur;
+            while (cur<end && html_space(*cur)) ++cur;
             if (cur==end || *cur++!='>') return fail(b,"HTML 文档类型有误");
             continue;
         }

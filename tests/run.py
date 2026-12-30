@@ -7,10 +7,11 @@ import resource
 import tempfile
 import xml.etree.ElementTree as ET
 
-from verify import (BUILD, ROOT, MAGIC, PERCENT_CASES, calc, compare, compare_stress, check_format,
-                    check_stress, workbook, records, u16, u32)
+from verify import (BUILD, ROOT, MAGIC, WIDTH_CASES, calc, compare, compare_native, compare_stress,
+                    check_format, check_stress, workbook, records, u16, u32)
 
 CLI = BUILD/"html2xls_cli"
+SCRIPT_TAILS = ("/", " attr", "\tX", " /", "\rX", "\nX", "\fX")
 BUILD.mkdir(exist_ok=True)
 if not __debug__:
     raise RuntimeError("Tests require enabled assertions")
@@ -27,6 +28,11 @@ def run(*args, status=0):
 def table(value, caption=""):
     cap = f"<caption>{caption}</caption>" if caption else ""
     return f"<table>{cap}<tr><td>{value}</td></tr></table>"
+
+
+def twin_scripts(body):
+    return (f'<tr><td>A<script>const a="{body}";</script>B</td>'
+            '<td>C<script>const b="-->";</script>D</td></tr>')
 
 
 def example(name, html):
@@ -102,6 +108,16 @@ def validation():
         assert failure.returncode == 1 and "写入" in failure.stderr.decode()
         assert dst.read_bytes() == original and not list(t.glob(".html2xls-*"))
         print("PASS 磁盘写入中断，原文件保留且临时文件已清理")
+        for tail in ("\v","\vFAKE","\t"):
+            html="<table>"+twin_scripts("<!--<script"+tail+">")+"</table>"
+            src.write_text(html,encoding="utf-8")
+            dst.write_bytes(original)
+            assert "已存在" in run(src,dst,status=1) and dst.read_bytes()==original
+            run(src,dst,"--force")
+            row=["AD"] if tail=="\t" else ["AB","CD"]
+            compare_native(dst,[("Table1",[row],[])])
+            assert src.read_bytes()==html.encode() and not list(t.glob(".html2xls-*"))
+        print("PASS H9 VT 两例保留 AB、CD，TAB 对照为 AD，拒绝覆盖时保留旧目标")
         dst.unlink()
         bad = ["", "FAKE no table", "<!--<table></table>-->",
                "<style><table></table></style><script><table></table></script>",
@@ -173,6 +189,13 @@ def validation():
                 table("A<script><!--x</script attr>Y</script>B"),
                 table("A<textarea>X</textarea/>Y</textarea>B"),
                 "<title>FAKE</title attr>X</title>"+table("AB")]
+        # H9/M19. The same spellings at a real close must protect an old workbook.
+        bad.append(table("A<script\v>FAKE</script>B"))
+        for prefix in (" ", " id=X", " id='X'"):
+            bad.append(f"<table><tr><td{prefix}\vcolspan=2>FAKE<td>B</table>")
+        for tail in (*SCRIPT_TAILS, "\v", " \v", "\x1f"):
+            for prefix in ("", "<!--", "<!--<script></script/"):
+                bad.append(table(f"A<script>{prefix}X</script{tail}>Y</script>B"))
         for tag in ("script","style","textarea"):
             bad.append(table(f"A<{tag}>X</{tag}示>B"))  # No real close.
         for case in bad:
@@ -344,12 +367,25 @@ def fixtures():
             "<!--x-><script></script>FAKE<td>Y-->",  # One dash cannot exit.
             "<!--<script>x-></script>FAKE<td>Y-->",
             "<!--<script></script示></script>FAKE<td>Y-->"]
-    rows=[f'<tr><td>A<script>const a="{body}";</script>B</td>'
-          '<td>C<script>const b="-->";</script>D</td></tr>' for body in bodies]
+    bodies += ["<!--<script"+tail+">" for tail in ("\v","\vFAKE","\x01","\x1f","\x7f")]
+    bodies += ["<!--<script></script"+tail+"></script>FAKE<td>Y-->" for tail in ("\v","!","x")]
+    rows=[twin_scripts(body) for body in bodies]
     rows.append('<tr><td>A<svg><foreignObject><div><script><!--><script></script>B'
                 '<script>--></script></div></foreignObject></svg>D</td><td>X</td></tr>')
     add("script-escapes","<table>"+"".join(rows)+"</table>",
         [("Table1",[["AB","CD"]]*len(bodies)+[["ABD","X"]],[])])
+    # Only HTML delimiters switch layers. VT still folds in visible text.
+    rows=[twin_scripts("<!--<ScRiPt"+tail+">") for tail in ("\t","\n","\f","\r"," ","/","")]
+    add("script-delimiters","<table>"+"".join(rows)+"<tr><td>A\vB</table>"
+        "<table><tr><td id=X\tcolspan=2>FAKE<td>B</table>",
+        [("Table1",[["AD"]]*len(rows)+[["A B"]],[]),("Table2",[["FAKE","","B"]],["A1:B1"])])
+    # M19. Do not consume a whole tag or require a '>' at the transition.
+    nested=["<!--<script></script"+tail+">-->" for tail in SCRIPT_TAILS]
+    nested.append("<!--<script></ScRiPt/FAKE")
+    foreign=[f'<tr><td>A<svg><foreignObject><div><script>const a="{body}";</script>B'
+             '</div></foreignObject></svg>C</td></tr>' for body in nested]
+    add("script-double","<table>"+"".join(map(twin_scripts,nested))+"</table><table>"+"".join(foreign)+"</table>",
+        [("Table1",[["AB","CD"]]*len(nested),[]), ("Table2",[["ABC"]]*len(nested),[])])
     # M15. The slash in the literal title text is removed by sheet-name cleanup.
     title="<title>A</title示></titleé></title😀>B</title>"
     rows=[]
@@ -401,8 +437,9 @@ def fixtures():
                 ("<th>" if i==0 else "<td>").join(row) for i,row in enumerate(grid))+"</table>"
         add(name,html,[("Table1",grid,[])])
     # Independent sheets keep the widest test from masking clipping in the others.
-    add("percent-width","".join("<table><tr><td>"+v+"<td>NEXT</table>" for v,_,_ in PERCENT_CASES),
-        [(f"Table{i}",[[v,"NEXT"]],[]) for i,(v,_,_) in enumerate(PERCENT_CASES,1)])
+    for name,cases in WIDTH_CASES.items():
+        add(name,"".join("<table><tr><td>"+v.replace("&","&amp;")+"<td>NEXT</table>" for v,_,_ in cases),
+            [(f"Table{i}",[[v,"NEXT"]],[]) for i,(v,_,_) in enumerate(cases,1)])
     for path in expected:
         check_format(path)
     print("PASS CFB 链、BIFF8 BOF、文本格式、列宽、加粗、冻结窗格、BLANK")

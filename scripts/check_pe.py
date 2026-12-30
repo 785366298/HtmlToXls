@@ -8,7 +8,7 @@ import sys
 import xml.etree.ElementTree as ET
 from PIL import Image
 
-EXPECTED_VERSION = "1.1.6.0"
+EXPECTED_VERSION = "1.1.7.0"
 title = "HtmlToXls v"+EXPECTED_VERSION.rsplit(".",1)[0]
 exe = Path(sys.argv[1]) if len(sys.argv)>1 else Path("build/HtmlToXls.exe")
 p = subprocess.check_output(["objdump", "-p", exe], text=True)

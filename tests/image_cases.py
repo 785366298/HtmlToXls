@@ -180,6 +180,76 @@ def png_ancillary():
     return good,bad
 
 
+def png_metadata_cases():
+    """M20. Keep CRC and raster valid, including at palette/bit-depth boundaries."""
+    good,bad=[],[]
+    palette=chunk(b"PLTE",bytes.fromhex("ff0000 0000ff"))
+    end=chunk(b"IEND",b"")
+
+    def parts(color,depth,channels):
+        header=struct.pack(">IIBBBBB",1,1,depth,color,0,0,0)
+        raster=bytes(1+(depth*channels+7)//8)
+        return b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",header),chunk(b"IDAT",zlib.compress(raster))
+
+    for color,channels in ((0,1),(2,3),(3,1),(4,2),(6,4)):
+        for depth in ((1,8) if color==3 else (1,8,16) if color==0 else (8,16)):
+            start,data=parts(color,depth,channels)
+            plte=palette if color==3 else b""
+            bg=b"\1" if color==3 else struct.pack(">H",(1<<depth)-1)*(1 if color in (0,4) else 3)
+            bits=b"\x08"*3 if color==3 else bytes([depth])*channels
+            for tag,value in ((b"bKGD",bg),(b"sBIT",bits)):
+                before,after=(plte,b"") if tag==b"bKGD" else (b"",plte)
+                block=chunk(tag,value)
+                good.append(start+before+block+after+data+end)
+                bad.extend([start+before+block*2+after+data+end,start+plte+data+block+end])
+                for v in (value[:-1],value+b"\0"):
+                    bad.append(start+before+chunk(tag,v)+after+data+end)
+            for v in (0,bits[0]+1):
+                bad.append(start+chunk(b"sBIT",bits[:-1]+bytes([v]))+plte+data+end)
+            if color==3:
+                bad.extend([start+chunk(b"bKGD",bg)+palette+data+end,
+                            start+palette+chunk(b"bKGD",b"\2")+data+end,
+                            start+palette+chunk(b"sBIT",bits)+data+end])
+            elif depth<16:
+                bad.append(start+chunk(b"bKGD",bg[:-2]+struct.pack(">H",1<<depth))+data+end)
+
+    start,data=parts(6,8,4)
+    stamp=struct.pack(">H5B",2026,1,1,0,0,0)
+    time=chunk(b"tIME",stamp)
+    bg=chunk(b"bKGD",bytes(6))
+    hist=chunk(b"hIST",struct.pack(">HH",1,0))
+    good += [start+time+data+end,start+data+time+end,
+             start+palette+bg+hist+data+end,start+bg+data+end]
+    bad += [start+time+data+time+end,start+bg+palette+data+end,start+hist+data+end,
+            start+palette+hist*2+data+end,start+palette+data+hist+end]
+    for tag,values in ((b"bKGD",[b"X"]),(b"sBIT",[b"\x08"]),
+                       (b"tIME",[b"X",stamp[:-1],stamp+b"\0",stamp[:-1]+b"\x3d"]),
+                       (b"acTL",[b"X",bytes(8),bytes(9)]),(b"fcTL",[bytes(26)]),
+                       (b"fdAT",[bytes(4)])):
+        bad.extend(start+chunk(tag,v)+data+end for v in values)
+    for n in (0,2,3,5,6):
+        bad.append(start+palette+chunk(b"hIST",bytes(n))+data+end)
+
+    # Other standard ancillary chunks have fixed fields or a bounded name
+    # followed by variable-size records. A legal empty text field is allowed.
+    for tag,value in ((b"cICP",bytes([1,13,0,1])),(b"cLLI",struct.pack(">II",10000,5000)),
+                      (b"mDCV",struct.pack(">8H2I",32000,16500,15000,30000,7500,3000,
+                                          15635,16450,1000000,1)),
+                      (b"sPLT",b"FAKE\0\x08"+bytes(6)),(b"sPLT",b"FAKE\0\x10"+bytes(20))):
+        good.append(start+chunk(tag,value)+data+end)
+        bad.extend(start+chunk(tag,v)+data+end for v in (value[:-1],value+b"\0"))
+    packed=zlib.compress(b"FAKE")
+    for tag,value in ((b"tEXt",b"F\0"),(b"zTXt",b"F\0\0"+packed),
+                      (b"iTXt",b"F\0\0\0\0\0"),(b"iTXt",b"F\0\1\0\0\0"+packed),
+                      (b"eXIf",bytes.fromhex("49492a00 08000000 0000 00000000"))):
+        good.append(start+data+chunk(tag,value)+end)
+    for tag,value in ((b"tEXt",b"F"),(b"zTXt",b"F\0\0"),(b"iTXt",b"F\0\0\0\0"),
+                      (b"iTXt",b"F\0\1\0\0\0"),(b"iCCP",b"F\0\0X"),(b"eXIf",bytes(7)),
+                      (b"sPLT",b"F\0\x08"),(b"sPLT",b"F\0\x04"+bytes(6))):
+        bad.append(start+chunk(tag,value)+data+end)
+    return good,bad
+
+
 def indexed_png(depth, entries, interlace, filt, raster):
     height,width=len(raster),len(raster[0])
     ihdr=struct.pack(">IIBBBBB",width,height,depth,3,0,0,interlace)

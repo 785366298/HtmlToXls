@@ -13,7 +13,7 @@
 
 #define PATH_CAP 32768
 #define DONE_MESSAGE (WM_APP+1)
-#define TITLE L"HtmlToXls v1.1.6"
+#define TITLE L"HtmlToXls v1.1.7"
 #define STAGE_MESSAGE (WM_APP+2)
 enum { PICK = 101, SAVE, START, OUTPUT_ID, INPUT_ID };
 
