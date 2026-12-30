@@ -22,6 +22,90 @@ func TestWideGlyphs(t *testing.T) {
 	}
 }
 
+func TestPrintTailWidths(t *testing.T) {
+	for _, r := range "ŴǄǇǊǱǢǼʤǶΜΨϢ⁘⁙⁓₪₨₼⋘⋙⨌" {
+		for _, n := range []int{30, 45} {
+			for _, role := range []string{"td", "th"} {
+				label := "FAKE-" + strings.Repeat(string(r), n) + "-END"
+				b := parsed(t, "<table><tr><"+role+">"+label+"<td>NEXT</table>")
+				if err := b.Write(&faultWriter{1 << 20}); err != nil {
+					t.Fatal(err)
+				}
+				s := b.Sheets[0]
+				c := s.Rows[0][0]
+				if c.Text != label || s.Rows[0][1].Text != "NEXT" || s.widths[0] < 70 ||
+					(n == 45 || strings.ContainsRune("⋘⋙⨌", r)) && (!c.wrap || s.heights[0] < 40) {
+					t.Errorf("%s %c × %d: width %d height %d wrap %t", role, r, n, s.widths[0], s.heights[0], c.wrap)
+				}
+			}
+		}
+	}
+}
+
+func TestSegmentLayout(t *testing.T) {
+	for _, tc := range []struct {
+		glyph, sep          string
+		length, words, down int
+	}{
+		{"0", "-", 42, 18, 1}, {"A", "/", 34, 18, 1}, {"Ŵ", " ", 26, 18, 1},
+		{"→", " ", 22, 7, 1}, {"→", " ", 22, 10, 1}, {"→", " ", 22, 18, 1},
+		{"0", " ", 42, 40, 2}, {"0", " ", 42, 64, 3},
+	} {
+		word := strings.Repeat(tc.glyph, tc.length)
+		txt := strings.Repeat(word+tc.sep, tc.words-1) + "N" + word + "-END"
+		for _, mix := range []bool{false, true} {
+			c := Cell{Across: 1, Down: tc.down, Text: txt, pixels: textPixels(txt)}
+			s := Sheet{Columns: 1, Rows: make([][]Cell, tc.down)}
+			limit := 544
+			if mix {
+				c.images = []picture{{media: &media{w: 96, h: 96}}}
+				s.count, limit = 1, 511
+			}
+			s.Rows[0] = []Cell{c}
+			s.layout()
+			base := make([]int, tc.down+1)
+			for i, h := range s.heights {
+				if h > limit {
+					t.Fatalf("%+v: row exceeds cap %v", tc, s.heights)
+				}
+				base[i+1] = base[i] + h
+			}
+			if base[tc.down] < tc.words*16 || s.Rows[0][0].Text != txt {
+				t.Errorf("%+v: insufficient space or changed text, rows %v", tc, s.heights)
+			}
+			if mix {
+				a := s.pictures[0].anchor
+				y := func(i int) float64 { return float64(base[a[i]]) + float64(a[i+1]*s.heights[a[i]])/256 }
+				if y(2) < float64(tc.words*16+3) || math.Abs(y(6)-y(2)-96) > 1 || y(6) > float64(base[tc.down]-3) {
+					t.Errorf("%+v: rows %v image y %.2f..%.2f", tc, s.heights, y(2), y(6))
+				}
+			}
+		}
+	}
+}
+
+func TestSpacedImageSize(t *testing.T) {
+	for _, tc := range []struct {
+		g string
+		n int
+	}{
+		{"0", 37}, {"0", 38}, {"A", 30}, {"A", 31}, {"B", 30}, {"1", 38}, {"W", 21}, {"X", 29},
+		{"中", 20}, {"∈", 23}, {"⊗", 23}, {"Ж", 23}, {"↑", 33}, {"✓", 25},
+	} {
+		txt := strings.Repeat(strings.Repeat(tc.g, tc.n)+" ", 23) + "N" + strings.Repeat(tc.g, tc.n-5) + "-END"
+		c := Cell{Across: 1, Down: 1, Text: txt, pixels: textPixels(txt),
+			images: []picture{{media: &media{w: 96, h: 232}}}}
+		s := Sheet{Columns: 1, Rows: [][]Cell{{c}}, count: 1}
+		s.layout()
+		a := s.pictures[0].anchor
+		w := float64((a[5]-a[1])*colTwips(s.widths[0])) / (15 * 1024)
+		top, h := float64(a[3]*s.heights[0])/256, float64((a[7]-a[3])*s.heights[0])/256
+		if top < 12*16+3 || math.Abs(w-96) > 1 || math.Abs(h-232) > 1 || s.heights[0] > 511 {
+			t.Errorf("%+v: y %.2f size %.2f × %.2f", tc, top, w, h)
+		}
+	}
+}
+
 func TestWordWrapHeight(t *testing.T) {
 	for _, word := range []string{strings.Repeat("0", 42), strings.Repeat("A", 34), strings.Repeat("Ж", 27)} {
 		for _, words := range []int{6, 12, 15, 18} {
@@ -97,7 +181,21 @@ func TestMergedImageHeights(t *testing.T) {
 		var s Sheet
 		s.Columns = 2
 		var source []int
-		if prefix != "" {
+		if prefix == "covered" || prefix == "wrapped" {
+			if lead != 0 {
+				for range 2 {
+					source = append(source, len(s.Rows))
+					s.Rows = append(s.Rows, []Cell{cell(0, 1, lead)})
+				}
+				lead = 0
+			}
+			source = append(source, len(s.Rows), len(s.Rows))
+			txt := "A"
+			if prefix == "wrapped" {
+				txt = strings.Repeat(txt, 200)
+			}
+			s.Rows = append(s.Rows, []Cell{cell(0, 2, 100), cell(1, 1, 503)}, []Cell{{Col: 1, Across: 1, Down: 1, Text: txt, pixels: textPixels(txt)}})
+		} else if prefix != "" {
 			s.Header = prefix == "th"
 			s.Rows = append(s.Rows, []Cell{{Across: 1, Down: 1, Text: "FAKE", pixels: textPixels("FAKE")}})
 		}
@@ -172,6 +270,9 @@ func TestMergedImageHeights(t *testing.T) {
 	// All image rows are full. Only the text row can move the grid.
 	check("td", 0, 1019, 503, 503, 503)
 	check("th", 503, 1019, 503, 503, 503)
+	// Only a row below the preceding merged picture has spare height.
+	check("wrapped", 0, 1019, 503, 503, 503)
+	check("covered", 503, 1019, 503, 503, 503)
 }
 
 func TestEightImageWidths(t *testing.T) {

@@ -54,6 +54,17 @@ func exifFieldOK(parent, tag uint16, typ, count int, value []byte, order binary.
 	dimension := func() bool {
 		return count == 1 && (typ == 3 && order.Uint16(value) != 0 || typ == 4 && order.Uint32(value) != 0)
 	}
+	rationals := func(n int) bool {
+		if typ != 5 || count != n {
+			return false
+		}
+		for i := range n {
+			if order.Uint32(value[8*i+4:]) == 0 {
+				return false
+			}
+		}
+		return true
+	}
 	switch parent {
 	case 0:
 		switch tag {
@@ -69,21 +80,23 @@ func exifFieldOK(parent, tag uint16, typ, count int, value []byte, order binary.
 				}
 			}
 			return true
-		case 0x0103, 0x0106: // Compression, PhotometricInterpretation
+		case 0x0106: // PhotometricInterpretation (zero is WhiteIsZero)
 			return typ == 3 && count == 1
-		case 0x010f: // Make (ASCII termination is checked for all tags)
+		case 0x010f, 0x0110: // Make, Model
 			return typ == 2
-		case 0x0115: // SamplesPerPixel
+		case 0x0103, 0x0115: // Compression, SamplesPerPixel
 			return typ == 3 && count == 1 && order.Uint16(value) != 0
 		case 0x011a, 0x011b: // XResolution, YResolution
-			return typ == 5 && count == 1 && order.Uint32(value[4:]) != 0
+			return rationals(1)
+		case 0x011c: // PlanarConfiguration: chunky or planar
+			return typ == 3 && count == 1 && (order.Uint16(value) == 1 || order.Uint16(value) == 2)
 		case 0x0128: // ResolutionUnit: none, inch, centimeter
 			return typ == 3 && count == 1 && order.Uint16(value) >= 1 && order.Uint16(value) <= 3
 		}
 	case 0x8769: // Exif
 		switch tag {
-		case 0x829a: // ExposureTime
-			return typ == 5 && count == 1 && order.Uint32(value[4:]) != 0
+		case 0x829a, 0x829d: // ExposureTime, FNumber
+			return rationals(1)
 		case 0xa001: // ColorSpace
 			return typ == 3 && count == 1
 		case 0xa002, 0xa003: // PixelXDimension, PixelYDimension
@@ -95,6 +108,8 @@ func exifFieldOK(parent, tag uint16, typ, count int, value []byte, order binary.
 			return typ == 1 && count == 4
 		case 1: // GPSLatitudeRef, including the ASCII terminator
 			return typ == 2 && count == 2 && (value[0] == 'N' || value[0] == 'S') && value[1] == 0
+		case 2, 4: // GPSLatitude, GPSLongitude: degrees, minutes, seconds
+			return rationals(3)
 		case 3: // GPSLongitudeRef
 			return typ == 2 && count == 2 && (value[0] == 'E' || value[0] == 'W') && value[1] == 0
 		}
@@ -126,8 +141,8 @@ func exifOK(d []byte) bool {
 	queue := []directory{{offset(4), 0}}
 	seen := map[int]bool{}
 	type region struct {
-		start, end int
-		directory  bool
+		start, end       int
+		directory, ascii bool
 	}
 	var regions []region
 	sizes := [...]int{0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8, 4}
@@ -145,9 +160,10 @@ func exifOK(d []byte) bool {
 		if n < 1 || remaining < 0 || pos+n*12+4 > len(d) {
 			return false
 		}
-		regions = append(regions, region{pos - 2, pos + n*12 + 4, true})
+		regions = append(regions, region{start: pos - 2, end: pos + n*12 + 4, directory: true})
 		var previous uint16
 		bitDepths := 0
+		rgb := false
 		for j := 0; j < n; j++ {
 			tag, typ := order.Uint16(d[pos:]), int(order.Uint16(d[pos+2:]))
 			if j > 0 && tag <= previous || typ == 0 || typ >= len(sizes) {
@@ -166,18 +182,27 @@ func exifOK(d []byte) bool {
 				if at < 8 || at%2 != 0 || at > len(d)-size {
 					return false
 				}
-				regions = append(regions, region{at, at + size, false})
+				regions = append(regions, region{start: at, end: at + size, ascii: typ == 2})
+			} else if typ == 2 && !asciiBytes(d[at:at+size]) {
+				return false
 			}
 			if typ == 2 && d[at+size-1] != 0 || !exifFieldOK(parent, tag, typ, count, d[at:at+size], order) {
 				return false
 			}
-			// Tags are sorted. When both are present in this image IFD,
-			// BitsPerSample precedes the declared SamplesPerPixel.
-			if parent == 0 && tag == 0x0102 {
-				bitDepths = count
-			}
-			if parent == 0 && tag == 0x0115 && bitDepths != 0 && bitDepths != int(order.Uint16(d[at:])) {
-				return false
+			// Both tags precede SamplesPerPixel in this sorted IFD. Extra
+			// channels (such as alpha) are allowed in addition to RGB.
+			if parent == 0 {
+				switch tag {
+				case 0x0102:
+					bitDepths = count
+				case 0x0106:
+					rgb = order.Uint16(d[at:]) == 2
+				case 0x0115:
+					samples := int(order.Uint16(d[at:]))
+					if bitDepths != 0 && bitDepths != samples || rgb && samples < 3 {
+						return false
+					}
+				}
 			}
 			switch tag {
 			case 0x0132, 0x9003, 0x9004: // DateTime, DateTimeOriginal, DateTimeDigitized
@@ -215,7 +240,7 @@ func exifOK(d []byte) bool {
 	// Out-of-line values may share storage, but cannot cover any part of
 	// an IFD, including one discovered later through a subdirectory pointer.
 	sort.Slice(regions, func(i, j int) bool { return regions[i].start < regions[j].start })
-	dirEnd, valueEnd := 0, 0
+	dirEnd, valueEnd, asciiEnd := 0, 0, 0
 	for _, r := range regions {
 		if r.start < dirEnd || r.directory && r.start < valueEnd {
 			return false
@@ -224,6 +249,23 @@ func exifOK(d []byte) bool {
 			dirEnd = r.end
 		} else {
 			valueEnd = max(valueEnd, r.end)
+			// Scan shared ASCII storage only once, even if many fields
+			// reference overlapping substrings of the same large value.
+			if r.ascii && r.end > asciiEnd {
+				if !asciiBytes(d[max(asciiEnd, r.start):r.end]) {
+					return false
+				}
+				asciiEnd = r.end
+			}
+		}
+	}
+	return true
+}
+
+func asciiBytes(value []byte) bool {
+	for _, b := range value {
+		if b > 0x7f {
+			return false
 		}
 	}
 	return true

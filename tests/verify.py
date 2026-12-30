@@ -234,6 +234,10 @@ combinations = ["⁂⁉⅒₩😀"*6, "⅒ↈↀↂ₩"*6]
 texts.extend("FAKE-"+s+"-END" for s in combinations)
 visible = ["FAKE-"+ch*30+"-EHD" for ch in "⬅⬆⬇⬜⬛⏩"+wide]
 visible.extend("FAKE-"+s+"-EHD" for s in combinations)
+# Check both lengths for the wider digraphs, fallback glyphs and currency signs.
+extra = "ŴǄǇǊǱǢǼʤǶΜΨϢ⁘⁙⁓₪₨₼⋘⋙⨌"
+texts.extend("FAKE-"+g*n+"-END" for g in extra for n in (30, 45))
+visible.extend("FAKE-"+g*(45 if g in "Ψ₪" else 30)+"-EHD" for g in extra)
 texts.extend(visible)
 display = []
 for head in (False, True):
@@ -315,19 +319,35 @@ with ZipFile(READ / "fallback.xlsx") as z:
 print("Calc mixed fallback fonts: 4 exact cell pairs in XLSX, 2 visible END/EHD pairs in PDF")
 
 panels = {h: make_image(96, h, color="red") for h in (96, 232)}
-labels = [("FAKE-"+g*n+"-END", 96) for g,n in [("↑",880),("✓",880),("→",880),("↑",60)]]
-labels.extend(("FAKE-"+g*700+"-END", 232) for g in "∈Ж⊗")
-# Keep the last word the same length and change only its first letter.
-# A complete PDF text layer alone cannot detect clipping or an opaque image.
+labels = [("FAKE-"+g*n+"-END", 96, 1) for g,n in [("↑",880),("✓",880),("→",880),("↑",60)]]
+labels.extend(("FAKE-"+g*700+"-END", 232, 1) for g in "∈Ж⊗")
+# Change only the first letter of the final segment. The text layer
+# survives even when a picture covers the letter or Calc clips the row.
 word_pairs = []
+# Keep the exact raster check for the existing square-panel controls.
+square_controls = {label for label,h,_ in labels if h == 96}
 for height in (96, 0):
-    for runs in (15, 18):
+    for g, n, runs, sep, down in [
+        ("0",42,15," ",1), ("0",42,18," ",1), ("0",42,18,"-",1), ("A",34,18,"/",1),
+        ("Ŵ",26,18," ",1), ("→",22,7," ",1), ("→",22,10," ",1), ("→",22,18," ",1),
+        ("0",42,40," ",2),
+    ]:
         word_pairs.append(len(labels)+1)
         for letter in "NH":
-            labels.append((("0"*42+" ")*(runs-1)+letter+"0"*37+"-END", height))
-mixed = convert("panels", "".join("<table><tr><td>"+label+(tag(panels[h]) if h else "")+"<td>NEXT</table>"
-                                 for label,h in labels), [15,15,11,2,0,0,0,0,0,0])
-payload = check_biff(mixed, 15, 11, 2)
+            last = letter + g*(n if g == "→" else n-5) + "-END"
+            label = (g*n+sep)*(runs-1)+last
+            labels.append((label, height, down))
+            if g == "0" and sep == " " and height == 96 and down == 1:
+                square_controls.add(label)
+for g, n in [("0",37),("0",38),("A",30),("A",31),("B",30),("1",38),("W",21),("X",29),
+             ("中",20),("∈",23),("⊗",23),("Ж",23),("↑",33),("✓",25)]:
+    labels.append(((g*n+" ")*23+"N"+g*(n-5)+"-END", 232, 1))
+npics = sum(bool(h) for _,h,_ in labels)
+nrows = sum(down for _,_,down in labels)
+mixed = convert("panels", "".join(f"<table><tr><td rowspan='{down}'>"+label+
+                (tag(panels[h]) if h else "")+"<td>NEXT"+"<tr><td>"*(down-1)+"</table>"
+                for label,h,down in labels), [len(labels),nrows,npics,2,0,0,0,0,0,0])
+payload = check_biff(mixed, len(labels), npics, 2)
 assert all(payload.count(panel) == 1 for panel in panels.values())
 calc([mixed], "xlsx")
 calc([mixed], "pdf")
@@ -335,24 +355,34 @@ pdf = READ / "panels.pdf"
 pages = pdf_pages(pdf)
 assert len(pages) == len(labels)
 with ZipFile(READ / "panels.xlsx") as z:
-    for i,((label,target),page) in enumerate(zip(labels,pages),1):
-        assert grid(z,i)[1] == {"A1":label, "B1":"NEXT"}
+    picture_index = 0
+    for i,((label,target,down),page) in enumerate(zip(labels,pages),1):
+        sheet, values = grid(z,i)
+        assert {k:v for k,v in values.items() if v} == {"A1":label, "B1":"NEXT"}
+        if down > 1:
+            assert sheet.find(".//{*}mergeCell").get("ref") == f"A1:A{down}"
         assert page_text(page) == label.replace(" ", "")
         if not target:
             continue
-        (_, img, w, h, x, y), = drawings(z,i)
+        picture_index += 1
+        (_, img, w, h, x, y), = drawings(z,picture_index)
         assert img.size == (96,target) and max(abs(w-96),abs(h-target)) <= 1, (i,w,h)
         bottom = max(float(t.get("yMax")) for t in page.findall(".//{*}word") if t.text!="NEXT") * 96/72
         red, _, blue = render(pdf,i,96).split()
         mask = ImageChops.subtract(red,blue).point(lambda v: 255 if v>40 else 0)
         x1,y1,x2,y2 = mask.getbbox()
         assert y1>bottom and abs(x2-x1-96)<=1 and abs(y2-y1-target)<=2, (i,bottom,mask.getbbox())
-        if target == 96:
+        if label in square_controls:
             assert (x2-x1,y2-y1)==(96,96) and mask.histogram()[255]==96*96, (i,mask.getbbox())
+        elif target == 96:
+            # Fractional drawing endpoints may round a pixel apart at 96 dpi.
+            assert abs(y2-y1-96)<=1 and mask.histogram()[255] >= 95*95, (i,mask.getbbox())
+        else:
+            assert mask.histogram()[255] >= 95*(target-2), (i,mask.getbbox())
 for i in word_pairs:
     delta = ImageChops.difference(render(pdf,i,144), render(pdf,i+1,144))
     assert delta.getbbox() and delta.getbbox()[3]-delta.getbbox()[1] >= 12, (i,delta.getbbox())
-print("Calc mixed: 96x96 and 96x232 panels below complete text, 4 visible last-word N/H pairs")
+print(f"Calc mixed: {npics} full 96x96 and 96x232 panels below text, {len(word_pairs)} visible N/H pairs including merged cells")
 
 # Mixed progressive/sequential streams with several subsampling factors,
 # component modes and quantization tables. The original JPEG bytes must survive.
@@ -409,6 +439,15 @@ for prefix, lead in (("td", False), ("th", True)):
     html += ("<tr><td>"+tag(make_image(8,503)))*2+"</table>"
     first = 2 if lead else 1
     merged_sources.append(([(1,503)] if lead else [])+[(first,1019)]+[(first+i,503) for i in range(3)])
+# The first merged picture ends in its first row. Its unused second
+# row may adjust the absolute origin of the following three-row merge.
+for n, lead in [(200,0), (1,2)]:
+    full = tag(make_image(8,503))
+    html += "<table>"+("<tr><td>"+full)*lead
+    html += '<tr><td rowspan="2">'+tag(make_image(8,100))+"<td>"+full+"<tr><td>"+"A"*n
+    html += '<tr><td rowspan="3">'+tag(make_image(8,1019))+"<td>"+full+("<tr><td>"+full)*2+"</table>"
+    merged_sources.append([(r,503) for r in range(lead)]+[(lead,100),(lead,503),(lead+2,1019)]+
+                          [(lead+r,503) for r in range(2,5)])
 anchors = convert("anchors", html)
 idx = -1
 tiny_index = len(width_cases)+len(heights)

@@ -300,6 +300,42 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 		check("zero samples", "eXIf", short(0x115, 0), false)
 		check("manufacturer", "eXIf", ascii(0x10f), true)
 		check("manufacturer SHORT", "eXIf", short(0x10f, 2), false)
+		check("zero compression", "eXIf", short(0x103, 0), false)
+		check("planar ASCII", "eXIf", ascii(0x11c), false)
+		for _, v := range []uint16{0, 1, 2, 3} {
+			check("planar", "eXIf", short(0x11c, v), v == 1 || v == 2)
+		}
+		for _, tag := range []uint16{0x10f, 0x110} {
+			check("camera ASCII", "eXIf", entry(tag, 2, 5, []byte("FAKE\x00"), 26), true)
+			check("camera SHORT", "eXIf", short(tag, 1), false)
+			check("camera high inline", "eXIf", entry(tag, 2, 2, []byte{255, 0}, 0), false)
+			check("camera high external", "eXIf", entry(tag, 2, 6, []byte("FAKE\xff\x00"), 26), false)
+		}
+		check("binary private", "eXIf", entry(0xc342, 7, 5, []byte("FAKE\xff"), 26), true)
+		for _, samples := range []uint16{1, 2, 3, 4} {
+			fields := two(short(0x103, 1), short(0x106, 2))
+			fields = append(fields[:34], short(0x115, samples)[10:]...)
+			order.PutUint16(fields[8:], 3)
+			check("RGB sample count", "eXIf", fields, samples >= 3)
+		}
+		// The pointed-to rational array follows two one-entry directories.
+		rational := func(tag uint16, values ...[]byte) []byte {
+			d := entry(tag, 5, uint32(len(values)), nil, 0)
+			order.PutUint32(d[18:], 44)
+			return append(d, bytes.Join(values, nil)...)
+		}
+		zero := make([]byte, 8)
+		check("FNumber", "eXIf", child(rational(0x829d, res)), true)
+		check("FNumber type", "eXIf", child(ascii(0x829d)), false)
+		check("FNumber denominator", "eXIf", child(rational(0x829d, zero)), false)
+		for _, tag := range []uint16{2, 4} {
+			unit := make([]byte, 8)
+			order.PutUint32(unit[4:], 1)
+			check("GPS coordinate", "eXIf", gps(rational(tag, res, unit, unit)), true)
+			check("GPS coordinate SHORT", "eXIf", gps(short(tag, 0)), false)
+			check("GPS coordinate count", "eXIf", gps(rational(tag, unit)), false)
+			check("GPS coordinate denominator", "eXIf", gps(rational(tag, unit, unit, zero)), false)
+		}
 		check("bits ASCII", "eXIf", ascii(0x102), false)
 		check("zero bits", "eXIf", short(0x102, 0), false)
 		check("grayscale", "eXIf", two(short(0x102, 8), short(0x115, 1)), true)

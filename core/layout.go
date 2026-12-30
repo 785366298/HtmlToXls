@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 type shape struct {
@@ -15,72 +16,114 @@ type shape struct {
 // Pixel estimates for Arial 10 at 96 dpi. Wide punctuation needs more
 // space than Latin letters even when its Unicode block is not East Asian.
 func textPixels(s string) int {
-	return measureText(s, false)
-}
-
-func measureText(s string, wrapped bool) int {
 	n := 0
 	for _, r := range s {
-		switch {
-		case unicode.Is(unicode.Mn, r) || r == 0x200d:
-		// The column needs room for font substitution. Once it is full,
-		// estimate line breaks using the advances of common Arial glyphs
-		// so the extra column allowance doesn't accumulate over many lines.
-		case wrapped && (r >= 0x2208 && r <= 0x220d || r >= 0x2295 && r <= 0x229f ||
-			r >= 'А' && r <= 'Я' || strings.ContainsRune("←→↤↦⇄⇆⇌", r)):
-			n += 13
-		case wrapped && (r == '↑' || r == '↓'):
-			n += 9
-		case wrapped && r == '✓':
-			n += 12
-		case r == '\u2e3a': // two-em dash
-			n += 30
-		case r == '\u2e3b': // three-em dash
-			n += 45
-		case r == '‱' || r == '⁂' || r >= 0x2047 && r <= 0x2049 ||
-			r >= 0x2150 && r <= 0x218f || r >= 0x27f5 && r <= 0x27ff ||
-			r >= 0x0460 && unicode.Is(unicode.Cyrillic, r) && unicode.IsUpper(r):
-			// Multiple punctuation, number forms and long arrows may exceed one em.
-			n += 21
-		case r >= 0x1f300 && r <= 0x1faff: // pictographs and emoji
-			n += 18
-		case r == '₩' || r >= '¼' && r <= '¾':
-			n += 16
-		case r >= 0x2100 && r <= 0x214f || r >= 0x2190 && r <= 0x21ff ||
-			r >= 0x2300 && r <= 0x23ff || r >= 0x25a0 && r <= 0x27bf ||
-			r >= 0x2900 && r <= 0x297f || r >= 0x2b00 && r <= 0x2bff:
-			// Include technical symbols and supplemental arrows. Calc may
-			// render these with the same wide fallback as dingbats.
-			n += 16
-		case r >= 0x2e80 || r >= 0x1100 && r <= 0x11ff || r >= 0x2460 && r <= 0x24ff ||
-			r >= 0x2200 && r <= 0x22ff || r >= 0x27c0 && r <= 0x27ef || r >= 0x2980 && r <= 0x2aff ||
-			unicode.IsUpper(r) && unicode.Is(unicode.Cyrillic, r) || strings.ContainsRune("…—―‰※ÆŒæœ", r):
-			n += 15
-		case strings.ContainsRune("W@%Ｍ", r):
-			n += 14
-		case unicode.Is(unicode.Cyrillic, r):
-			n += 12
-		case strings.ContainsRune("Mwm&", r):
-			n += 11
-		case strings.ContainsRune(" ilI.,:;!'|", r):
-			n += 4
-		case strings.ContainsRune("frt-/()[]", r):
-			n += 6
-		case r > 127 || unicode.IsUpper(r):
-			n += 10
-		default:
-			n += 8
-		}
+		n += glyphPixels(r)
 	}
-
 	return n
 }
 
-// Parse normalizes whitespace to single spaces. A word which does not
-// fit starts on the next line, leaving the previous line's slack unused.
-// Only words wider than a whole line need to be split.
+func glyphPixels(r rune) int {
+	switch {
+	case unicode.Is(unicode.Mn, r) || r == 0x200d:
+		return 0
+	case r >= 'Ǆ' && r <= 'ǌ' || r >= 'Ǳ' && r <= 'ǳ' || strings.ContainsRune("₨⋘⋙⨌", r):
+		// Digraphs and compound symbols may span considerably more than one em.
+		return 21
+	case r >= 0x20a0 && r <= 0x20cf || strings.ContainsRune("ŴŵǢǣǼǽǶʤ⁓⁘⁙", r) ||
+		unicode.IsUpper(r) && (unicode.Is(unicode.Greek, r) || unicode.Is(unicode.Coptic, r)):
+		return 16
+	case r == '\u2e3a': // two-em dash
+		return 30
+	case r == '\u2e3b': // three-em dash
+		return 45
+	case r == '‱' || r == '⁂' || r >= 0x2047 && r <= 0x2049 ||
+		r >= 0x2150 && r <= 0x218f || r >= 0x27f5 && r <= 0x27ff ||
+		r >= 0x0460 && unicode.Is(unicode.Cyrillic, r) && unicode.IsUpper(r):
+		// Multiple punctuation, number forms and long arrows may exceed one em.
+		return 21
+	case r >= 0x1f300 && r <= 0x1faff: // pictographs and emoji
+		return 18
+	case r >= '¼' && r <= '¾':
+		return 16
+	case r >= 0x2100 && r <= 0x214f || r >= 0x2190 && r <= 0x21ff ||
+		r >= 0x2300 && r <= 0x23ff || r >= 0x25a0 && r <= 0x27bf ||
+		r >= 0x2900 && r <= 0x297f || r >= 0x2b00 && r <= 0x2bff:
+		// Include technical symbols and supplemental arrows. Calc may
+		// render these with the same wide fallback as dingbats.
+		return 16
+	case r >= 0x2e80 || r >= 0x1100 && r <= 0x11ff || r >= 0x2460 && r <= 0x24ff ||
+		r >= 0x2200 && r <= 0x22ff || r >= 0x27c0 && r <= 0x27ef || r >= 0x2980 && r <= 0x2aff ||
+		unicode.IsUpper(r) && unicode.Is(unicode.Cyrillic, r) || strings.ContainsRune("…—―‰※ÆŒæœ", r):
+		return 15
+	case strings.ContainsRune("W@%Ｍ", r):
+		return 14
+	case unicode.Is(unicode.Cyrillic, r):
+		return 12
+	case strings.ContainsRune("Mwm&", r):
+		return 11
+	case strings.ContainsRune(" ilI.,:;!'|", r):
+		return 4
+	case strings.ContainsRune("frt-/()[]", r):
+		return 6
+	case r > 127 || unicode.IsUpper(r):
+		return 10
+	default:
+		return 8
+	}
+}
+
+// Keep fractional advances until the entire segment is measured. Rounding
+// each digit up to 8 px can turn two short words into two separate lines.
+func linePixels(s string, width int, head bool) int {
+	quarters, flowAdjustment := 0, 0
+	for _, r := range s {
+		switch {
+		case r >= '0' && r <= '9':
+			quarters += 30
+		case strings.ContainsRune("ABEKPSVXY", r):
+			quarters += 36
+		case strings.ContainsRune("WŴ", r):
+			quarters += 51
+		case r == 'M' || r == 'm':
+			quarters += 45
+		case r == 'Ж':
+			quarters += 50
+		case r >= 0x2208 && r <= 0x220d || r >= 0x2295 && r <= 0x229f || strings.ContainsRune("↤↦⇄⇆⇌", r):
+			quarters += 48
+		case r == '↑' || r == '↓':
+			quarters += 34
+		case r == '✓':
+			quarters += 46
+		case r == '←' || r == '→':
+			quarters += 53
+			flowAdjustment--
+		case r >= 'А' && r <= 'Я':
+			quarters += 52
+		case unicode.Is(unicode.Han, r):
+			quarters += 56
+			flowAdjustment += 4
+		default:
+			quarters += glyphPixels(r) * 4
+		}
+	}
+	weight := 10
+	if head {
+		weight = 11
+	}
+	// A run wider than the whole column flows across lines. Retain
+	// the continuous-run estimates (13 px for arrows and 15 px for
+	// Han with taller fallback fonts) when no word boundary can help.
+	if quarters*weight > width*40 {
+		quarters += flowAdjustment
+	}
+	return (quarters*weight + 39) / 40
+}
+
+// A space disappears at a line break. A hyphen or slash stays on the
+// preceding line. Pack whole segments, splitting only overlong runs.
 func wrappedLines(c *Cell, width int, head bool) int {
-	if len(c.images) == 0 && !strings.Contains(c.Text, " ") {
+	if len(c.images) == 0 && !strings.ContainsAny(c.Text, " -/‐–") {
 		return (c.pixels + width - 1) / width
 	}
 	lines, used := 1, 0
@@ -88,25 +131,36 @@ func wrappedLines(c *Cell, width int, head bool) int {
 	if head {
 		space = 5
 	}
-	for word := range strings.SplitSeq(c.Text, " ") {
-		w := measureText(word, len(c.images) > 0)
-		if head {
-			w = (w*11 + 9) / 10
+	place := func(segment string, gap int) {
+		w := linePixels(segment, width, head)
+		// After punctuation a long run can start in the remaining
+		// space. A space before a new word offers a clean break.
+		if used > 0 && used+gap+w > width && (gap > 0 || w <= width) {
+			lines++
+			used = 0
 		}
 		if used > 0 {
-			if used+space+w > width {
-				lines++
-				used = 0
-			} else {
-				used += space
-			}
-		}
-		if w > width {
-			full := (w - 1) / width
-			lines += full
-			w -= full * width
+			used += gap
 		}
 		used += w
+		if used > width {
+			full := (used - 1) / width
+			lines += full
+			used -= full * width
+		}
+	}
+	for word := range strings.SplitSeq(c.Text, " ") {
+		start, gap := 0, space
+		for i, r := range word {
+			if r == '-' || r == '/' || r == '‐' || r == '–' {
+				end := i + utf8.RuneLen(r)
+				place(word[start:end], gap)
+				start, gap = end, 0
+			}
+		}
+		if start < len(word) {
+			place(word[start:], gap)
+		}
 	}
 	return max(2, lines)
 }
@@ -191,7 +245,9 @@ func (s *Sheet) textHeight(c *Cell, head bool) int {
 		return 20
 	}
 	lines := wrappedLines(c, width, head)
-	height := min(544, lines*20+6)
+	// grow applies the cap to each physical row. The text itself may
+	// need the combined capacity of every row in a vertical merge.
+	height := lines*20 + 6
 	if len(c.images) > 0 {
 		// Allow 16 px per line (10 pt at 96 dpi plus leading) before
 		// shrinking a width-fitted picture.
@@ -521,12 +577,16 @@ func (s *Sheet) placeImages(limits []int) {
 	}
 	best := s.planHeights(ending, ceilings, base, 8)
 	if best.excess > 0 {
-		// Outside image spans only the total padding of a text run
-		// matters. One period covers every absolute rounding offset.
-		// Work backwards so long runs need at most 23 candidate rows.
-		room := 0
+		// Only rows from a picture's origin through its bottom affect
+		// its local coordinates. Below that point even a row covered by
+		// the merge can shift later pictures. One period of total padding
+		// covers all rounding offsets between successive spans.
+		room, first := 0, len(limits)
 		for i := len(limits) - 1; i >= 0; i-- {
-			if limits[i] == 511 {
+			if len(ending[i]) > 0 {
+				first = min(first, ending[i][0].row)
+			}
+			if i >= first {
 				room = originPeriod - 1
 			} else if room > 0 && s.heights[i] < limits[i] {
 				add := min(room, limits[i]-s.heights[i])
