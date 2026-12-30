@@ -121,6 +121,17 @@ static uint32_t entity(const Byte **at, const Byte *end) {
         }
         if (first == p) return '&';
         *at = p < end && *p == ';' ? p+1 : p;
+        /* HTML's legacy numeric references only. The five unmapped C1
+           controls keep their code points. Literal UTF-8 takes no detour. */
+        if (c>=0x80 && c<=0x9f) {
+            static const uint16_t c1[] = {
+                0x20ac,0x0081,0x201a,0x0192,0x201e,0x2026,0x2020,0x2021,
+                0x02c6,0x2030,0x0160,0x2039,0x0152,0x008d,0x017d,0x008f,
+                0x0090,0x2018,0x2019,0x201c,0x201d,0x2022,0x2013,0x2014,
+                0x02dc,0x2122,0x0161,0x203a,0x0153,0x009d,0x017e,0x0178
+            };
+            return c1[c-0x80];
+        }
         return c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff) ? 0 : c;
     }
     while (p < end && p-*at < 10 && alpha(*p)) ++p;
@@ -305,31 +316,75 @@ static unsigned maximum(unsigned a, unsigned b) { return a>b ? a : b; }
 static unsigned col_pixels(const Sheet *s, unsigned col) {
     return (111*s->widths[col]+7)/15;
 }
-/* Return the signed vertical rounding error in 1/256 px, even across rows. */
-static int endpoint(const Sheet *s, const Cell *c, unsigned x, unsigned y, uint16_t *a) {
-    unsigned col=c->col, row=c->row;
+static void horizontal_edge(const Sheet *s, const Cell *c, unsigned x, uint16_t *a) {
+    unsigned col=c->col;
     while (col<c->right && x>=col_pixels(s,col)) x-=col_pixels(s,col++);
-    while (row<c->bottom && y>=s->heights[row]) y-=s->heights[row++];
-    unsigned w=col_pixels(s,col), h=s->heights[row];
+    unsigned w=col_pixels(s,col);
     a[0]=(uint16_t)col; a[1]=(uint16_t)minimum(1023,(x*1024+w/2)/w);
-    a[2]=(uint16_t)row; a[3]=(uint16_t)minimum(255,(y*256+h/2)/h);
-    return (int)(a[3]*h)-(int)(y*256);
 }
-static void anchor(const Sheet *s, const Cell *c, Image *im,
-                   unsigned x, unsigned y, unsigned w, unsigned h) {
-    uint16_t *a=im->anchor;
-    int top=endpoint(s,c,x,y,a+1), bottom=endpoint(s,c,x+w,y+h,a+5);
-    if (a[1]==a[5] && a[2]>=a[6]) ++a[6];
 
-    /* Opposite rounding errors can add up to a full pixel, even collapsing
-       a 1 px picture. Move the less accurate edge one step towards its
-       target. Each step is < 2 px, so the height error becomes < 1 px. */
-    int error=bottom-top;
-    if (error>=256 || error<=-256) {
-        bool adjust_top=(top<0 ? -top : top)>(bottom<0 ? -bottom : bottom);
-        uint16_t *edge=a+(adjust_top ? 3 : 7); /* row, dy */
-        if ((adjust_top ? top : bottom)>0) --edge[1];
-        else if (++edge[1]==256) { ++edge[0]; edge[1]=0; }
+/* Return signed rounding error in 1/256 px. For integer pixel targets
+   and rows below 512 px, the nearest division always lies in 0..255. */
+static int vertical_edge(const Sheet *s, unsigned row, unsigned y, uint16_t *a) {
+    while (row+1<s->rows && y>=s->heights[row]) y-=s->heights[row++];
+    unsigned h=s->heights[row];
+    a[0]=(uint16_t)row;
+    a[1]=(uint16_t)((y*256+h/2)/h);
+    return (int)(a[1]*h)-(int)(y*256);
+}
+static unsigned magnitude(int value) {
+    return (unsigned)(value<0 ? -value : value);
+}
+static unsigned vertical_anchor(const Sheet *s, unsigned row, Image *im) {
+    uint16_t *top=im->anchor+3, *bottom=im->anchor+7;
+    int t=vertical_edge(s,row,im->y,top);
+    int b=vertical_edge(s,row,im->y+im->height,bottom);
+    int error=b-t;
+    if (magnitude(error)>=256) {
+        /* Try the adjacent divisions, but never trade an accurate lower
+           edge for an inaccurate one just to improve the height. */
+        int step=error>0 ? 1 : -1;
+        int next_t=t+step*s->heights[top[0]], next_b=b-step*s->heights[bottom[0]];
+        bool collapsed=top[0]==bottom[0] && top[1]==bottom[1];
+        if (magnitude(next_b)<=256 && magnitude(next_b)<magnitude(next_t)) {
+            bottom[1]=(uint16_t)(bottom[1]-step);
+            if (bottom[1]==256) { ++bottom[0]; bottom[1]=0; }
+            b=next_b;
+        } else if (magnitude(next_t)<=256 || collapsed) {
+            top[1]=(uint16_t)(top[1]+step);
+            if (top[1]==256) { ++top[0]; top[1]=0; }
+            t=next_t;
+        }
+    }
+    return maximum(maximum(magnitude(t),magnitude(b)),magnitude(b-t));
+}
+
+enum { IMAGE_ROW_LIMIT=511 };
+static void fit_anchors(Sheet *s) {
+    /* Images are in cell order. Work upwards so merged anchors see final
+       heights below them. Try a little extra padding only if the original
+       grid cannot keep both edges and the height below a pixel of error. */
+    for (size_t end=s->image_count;end;) {
+        size_t start=end-1;
+        unsigned row=s->images[start].anchor[3];
+        while (start && s->images[start-1].anchor[3]==row) --start;
+        unsigned best=s->heights[row], limit=minimum(best+8,IMAGE_ROW_LIMIT);
+        unsigned score=UINT32_MAX;
+        for (unsigned h=best;h<=limit;++h) {
+            s->heights[row]=(uint16_t)h;
+            unsigned worst=0;
+            for (size_t i=start;i<end;++i)
+                worst=maximum(worst,vertical_anchor(s,row,&s->images[i]));
+            if (worst<score) { best=h; score=worst; }
+            /* Calc rounds both edges to 0.01 mm. Leave one such unit
+               (96/2540 px, rounded up to 10/256 px) for the difference. */
+            if (score<=256-10) break;
+        }
+        if (best!=s->heights[row]) {
+            s->heights[row]=(uint16_t)best;
+            for (size_t i=start;i<end;++i) vertical_anchor(s,row,&s->images[i]);
+        }
+        end=start;
     }
 }
 static unsigned pack(const Book *b, Sheet *s, Cell *c, unsigned width_px,
@@ -348,7 +403,15 @@ static unsigned pack(const Book *b, Sheet *s, Cell *c, unsigned width_px,
             h=max_height;
         }
         if (x+w+4>width_px) { x=4; y+=line+4; line=0; }
-        if (place) anchor(s,c,im,x,y,w,h);
+        if (place) {
+            uint16_t *a=im->anchor;
+            horizontal_edge(s,c,x,a+1);
+            horizontal_edge(s,c,x+w,a+5);
+            if (a[1]==a[5] && a[2]>=a[6]) ++a[6];
+            a[3]=c->row; /* starting row until fit_anchors places the edges */
+            im->y=y;
+            im->height=h;
+        }
         x+=w+4; line=maximum(line,h);
     }
     return y+line+4;
@@ -367,7 +430,7 @@ static bool layout_sheet(Book *b, Sheet *s) {
             c->right=s->merges[merge].right;
             c->bottom=s->merges[merge++].bottom;
         }
-        if (c->id || c->image_count || c->right!=c->col || c->bottom!=c->row)
+        if (c->id || c->image_count)
             for (unsigned j=c->col;j<=c->right;++j) if (s->widths[j]<8) s->widths[j]=8;
     }
     /* Size unmerged columns first. Merges only contribute the remaining deficit. */
@@ -401,7 +464,7 @@ static bool layout_sheet(Book *b, Sheet *s) {
         }
         unsigned lines=(text+chars-4)/(chars-3);
         c->wrap=lines>1;
-        unsigned max_row=c->image_count ? 511 : 544;
+        unsigned max_row=c->image_count ? IMAGE_ROW_LIMIT : 544;
         unsigned rows=c->bottom-c->row+1, limit=rows*max_row;
         unsigned want=minimum(limit,lines*((s->bold && !c->row)?32:24));
         if (c->image_count) {
@@ -422,6 +485,7 @@ static bool layout_sheet(Book *b, Sheet *s) {
             }
         }
     }
+    fit_anchors(s);
     return true;
 }
 
@@ -861,6 +925,7 @@ static bool parse(Parser *p, const Byte *cur, const Byte *end) {
         if (!read_tag(&cur,end,&tag)) return fail(b,"HTML 标签或属性引号有误");
         if (tag.closing && tag.self_closing)
             return fail(b,"结束标签不能自闭合");
+        if (p->svg_depth && tag.self_closing && named(tag.name,"script style")) continue;
         /* An SVG title is ordinary element content, including CDATA. Only
            a document title can supply the fallback sheet name. */
         if (!tag.closing && (is(&tag,"script") || is(&tag,"style") || is(&tag,"textarea") ||

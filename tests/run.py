@@ -41,10 +41,10 @@ def release_metadata():
         if not path.exists() and name.endswith(".md"):
             continue
         text=path.read_text(encoding="utf-8")
-        assert "HtmlToXls v1.1.2" in text,name
-        assert set(re.findall(r"\bv1(?:\.\d+)+\b",text))=={"v1.1.2"},name
+        assert "HtmlToXls v1.1.3" in text,name
+        assert set(re.findall(r"\bv1(?:\.\d+)+\b",text))=={"v1.1.3"},name
         if name in ("TASK.md","progress-v11.md"):
-            assert set(re.findall(r"\b1\.\d+\.\d+\.\d+\b",text))=={"1.1.2.0"},name
+            assert set(re.findall(r"\b1\.\d+\.\d+\.\d+\b",text))=={"1.1.3.0"},name
         if name=="progress-v11.md":
             assert "build/checksums.txt" in text and "build/allocations.txt" in text
             assert not re.search(r"\b[a-fA-F0-9]{64}\b|\d+\s*(次|处)\s*(内存)?分配",text)
@@ -121,6 +121,9 @@ def validation():
         for tag in ("script", "style"):
             for tail in (" attr", "/", " x=y", "!"):
                 bad.append(table(f"A<{tag}>X</{tag}{tail}>B<{tag}>C</{tag}>D"))
+            bad += [table(f"A<{tag}/>B"), table(f"<svg></svg><{tag} />"),
+                    table(f"<svg><{tag} type=FAKE/></svg>"),
+                    table(f"<svg><{tag}/></{tag}></svg>")]
         bad += ["<table><caption>A</caption><caption>B</caption></table>",
                 "<table><thead><tr><th rowspan=2>A</thead><tbody><tr><td>B</table>",
                 "<table><tr><td rowspan=2>A<tbody><tr><td>B</table>",
@@ -165,6 +168,10 @@ def fidelity():
         ("A<script.x-f>F</script.x-f>B<script>0</script>C", "AFBC"),
         ("A<td.foo>FAKE</td.foo>B<my-el>C</my-el>", "AFAKEBC"),
         ("A<svg><text><![CDATA[FAKE<&amp;>]]></text></svg>B", "AFAKE<&amp;>B"),
+        ('A<svg><style type="text/css"/><title>X</title></svg>B', "AXB"),
+        ("A<svg><script /><title>X</title></svg>B", "AXB"),
+        ("A<svg><g><style/><script type='FAKE'/></g><svg><script/></svg>"
+         "<title><![CDATA[&#133;]]></title><style>FAKE</style></svg>B", "A&#133;B"),
         ("A<script>ignore </scriptx> too</sCrIpT >B<style>0</style>C", "ABC"),
         ('<img alt="x &lt; y">', "[图片: x < y]"),
         ("6", "6"), ("'6", "'6"), ("00123", "00123"),
@@ -236,6 +243,15 @@ def fixtures():
     add("heading", "<h1>FAKE <em>测试</em></h1>"+table("  1 < 2 &amp; 3 > 2   "),
         [("FAKE 测试", [["1 < 2 & 3 > 2"]], [])])
     add("empty", table("&nbsp;"), [("Table1", [[""]], [])])
+    add("empty-merges", """<table>
+        <tr><td>A<td rowspan=2></td><td rowspan=0> &nbsp; </td><td colspan=2></td>
+        <td rowspan=2>X<td colspan=2>Y<td>B
+        <tr><td>C<td><td><td><td><td>D</table>""",
+        [("Table1", [["A","","","","","X","Y","","B"], ["C","","","","","","","","D"]],
+          ["B1:B2","C1:C2","D1:E1","F1:F2","G1:H1"])])
+    add("c1-names", table("1","&#133;")+table("2","…")+table("3","&#x85;"),
+        [("…",[["1"]],[]), ("… (2)",[["2"]],[]), ("… (3)",[["3"]],[])])
+    add("c1-title", "<title>X&#128;&#133;Y</title>"+table("FAKE"), [("X€…Y",[["FAKE"]],[])])
     # H2/H4/H5 and M1. Compare fixed literals in both BIFF8 and Calc's XLSX.
     add("markup", """<html><head><title>FAKE &Lt;</title><body>
         <table><colgroup><col><col><tbody><tr>

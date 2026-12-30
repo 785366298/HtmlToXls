@@ -51,6 +51,7 @@ typedef struct {
 typedef struct {
     uint16_t *alt, alt_len, anchor[9];
     uint32_t media;
+    uint32_t y, height; /* ideal pixels from the start of the cell */
 } Image;
 typedef struct Sheet {
     uint16_t name[NAME_LIMIT+1], name_len;

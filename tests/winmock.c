@@ -41,7 +41,7 @@ static Control *child(HWND h) {
 HWND CreateWindowExW(DWORD ex,LPCWSTR type,LPCWSTR title,DWORD style,int x,int y,int w,int ht,
                      HWND parent,HMENU id,HINSTANCE inst,void *extra) {
     if (!parent) {
-        assert(eq(title,L"HtmlToXls v1.1.2") && (style&WS_CLIPCHILDREN));
+        assert(eq(title,L"HtmlToXls v1.1.3") && (style&WS_CLIPCHILDREN));
         assert(w==736 && ht==459 && dpi==96 && registered_proc==window_proc);
         client=(RECT){0,0,w-16,ht-39};
         assert(!registered_proc(window,WM_CREATE,0,0));
@@ -219,6 +219,12 @@ int main(void){
     assert(!enabled && key(output_box,VK_RETURN) && !started);
     SetWindowTextW(output_box,L"FAKE.xlsx");
     assert(enabled && key(output_box,VK_RETURN) && !started && state==FAILED);
+    window_proc(window,WM_CTLCOLORSTATIC,12,(LPARAM)status);
+    assert(text_color==colors->error);
+    SetWindowTextW(output_box,L"FAKE.xls");
+    window_proc(window,WM_CTLCOLORSTATIC,12,(LPARAM)status);
+    assert(enabled && state==IDLE && text_color==colors->muted && !published);
+    assert(eq(line,L"请确认输入文件和 .xls 输出路径。"));
     copy(outBox,L"--force"); start(window); assert(!started);
     copy(outBox,L"FAKE.xls");
     exists=1; askYes=7; start(window); assert(!working && !started);
@@ -234,6 +240,8 @@ int main(void){
     assert(eq(line,L"正在解析表格、处理图片和排版…"));
     window_proc(window,STAGE_MESSAGE,active_id,1);
     window_proc(window,STAGE_MESSAGE,active_id+1,0);
+    window_proc(window,WM_COMMAND,OUTPUT_ID | (EN_CHANGE<<16),(LPARAM)output_box);
+    assert(!enabled && state==PROGRESS);
     assert(eq(line,L"正在保存工作簿…"));
     assert(!enter_files(1) && !dragging);
     target.methods->leave(&target);
@@ -253,6 +261,16 @@ int main(void){
     assert(eq(caption(start_button),L"开始转换") && IsWindowEnabled(output_box));
     window_proc(window,WM_PAINT,0,0);
     assert(check_mark);
+    cancel_dialog=true;
+    window_proc(window,WM_COMMAND,SAVE,(LPARAM)save_button);
+    assert(state==SUCCESS && eq(dest,outBox));
+    cancel_dialog=false;
+    window_proc(window,WM_COMMAND,SAVE,(LPARAM)save_button);
+    assert(state==IDLE && enabled && eq(outBox,L"FAKE/另存为.xls") && !eq(dest,outBox) && published==1);
+    assert(eq(line,L"请确认输入文件和 .xls 输出路径。"));
+    check_mark=false;
+    window_proc(window,WM_PAINT,0,0);
+    assert(!check_mark);
     identical=1; assert(convert(&job)==1 && published==1); identical=0;
     shortW=1; assert(convert(&job)==1 && deleted==1 && published==1); shortW=0;
     postOk=0; start(window);
@@ -263,6 +281,12 @@ int main(void){
     window_proc(window,WM_TIMER,active_id,0);
     window_proc(window,DONE_MESSAGE,active_id,0);
     assert(!working && closed==2 && enabled && !timers);
+    assert(state==SUCCESS && published==2);
+    SetWindowTextW(output_box,L"");
+    assert(!enabled && state==IDLE && eq(line,L"请确认输入文件和 .xls 输出路径。") && published==2);
+    SetWindowTextW(output_box,L"FAKE.xls");
+    assert(enabled && state==IDLE);
+    puts("PASS 输出另存、清空、纠正后缀清除旧反馈，取消选择和忙时保留状态");
     postOk=1; start(window);
     assert(worker(window)==0 && posted==2 && working);
     finished=1;
@@ -274,6 +298,8 @@ int main(void){
     finished=1;
     window_proc(window,DONE_MESSAGE,active_id,0);
     assert(!working && enabled && state==FAILED && closed==4 && !timers);
+    SetWindowTextW(output_box,L"example.xls");
+    assert(state==IDLE && enabled && published==3);
     identical=0;
     wchar_t *a=L"中文 FAKE.html",*b=L"example.xls",*f=L"--force";
     assert(argtest(2,a,NULL,NULL)==2);

@@ -13,7 +13,7 @@
 
 #define PATH_CAP 32768
 #define DONE_MESSAGE (WM_APP+1)
-#define TITLE L"HtmlToXls v1.1.2"
+#define TITLE L"HtmlToXls v1.1.3"
 #define STAGE_MESSAGE (WM_APP+2)
 enum { PICK = 101, SAVE, START, OUTPUT_ID, INPUT_ID };
 
@@ -374,7 +374,12 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (LOWORD(wp)==INPUT_ID || LOWORD(wp)==OUTPUT_ID) {
                 if (HIWORD(wp)==EN_SETFOCUS || HIWORD(wp)==EN_KILLFOCUS)
                     InvalidateRect(hwnd,LOWORD(wp)==INPUT_ID ? &layout.input : &layout.output,FALSE);
-                if (start_button && HIWORD(wp)==EN_CHANGE) ready();
+                if (start_button && HIWORD(wp)==EN_CHANGE) {
+                    ready();
+                    /* The single-line edit sends EN_CHANGE for Save As too. */
+                    if (!working && LOWORD(wp)==OUTPUT_ID && (state==SUCCESS || state==FAILED))
+                        set_status(hwnd,IDLE,L"请确认输入文件和 .xls 输出路径。");
+                }
             } else if (!working) {
                 switch (LOWORD(wp)) {
                     case PICK: browse(hwnd,false); break;

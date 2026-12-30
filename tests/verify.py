@@ -100,6 +100,8 @@ def check_format(path):
             assert all(styles[u16(v,4)][6]&8 for k,v in sheet_records if k==0xfd and u16(v,2)<4)
         if path.stem=="empty":
             assert widths==[4] and heights==[360]
+        if path.stem=="empty-merges":
+            assert widths==[8,4,4,4,4,8,8,8,8],widths
         if path.stem in ("display","head"):
             assert widths[0]>=32 and heights[0]==480
         if path.stem == "synthetic":
@@ -253,6 +255,10 @@ def compare(path, expected):
         shared = [string(x) for x in xml("sharedStrings")] if "xl/sharedStrings.xml" in z.namelist() else []
         for i, (name, grid, merges) in enumerate(expected, start=1):
             page = xml("worksheets/sheet"+str(i))
+            if path.stem=="empty-merges":
+                widths={j:round(float(col.get("width"))) for col in page.iter(NS+"col")
+                        for j in range(int(col.get("min")),int(col.get("max"))+1) if j<=9}
+                assert [widths[j] for j in range(1,10)]==[8,4,4,4,4,8,8,8,8]
             assert {item.get("ref") for item in page.iter(NS+"mergeCell")} == set(merges)
             actual = {}
             for cell in page.iter(NS+"c"):

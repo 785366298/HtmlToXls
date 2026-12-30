@@ -162,6 +162,36 @@ static bool inflate_png(const Byte *z, size_t n, Byte *out, size_t len) {
     } while (!final);
     return at==len && (r.bit+7)/8==n-4 && adler(out,len)==be32(z+n-4);
 }
+
+static int png_paeth(int left, int up, int corner) {
+    int a=up-corner, b=left-corner, c=a+b;
+    if (a<0) a=-a;
+    if (b<0) b=-b;
+    if (c<0) c=-c;
+    return a<=b && a<=c ? left : b<=c ? up : corner;
+}
+
+/* Indexed PNG predicts packed bytes (one byte per filter step at every
+   depth). Restore padding bits for the next row, but never sample them. */
+static bool png_indices(Byte *row, const Byte *prev, unsigned filter,
+                        size_t width, unsigned depth, unsigned entries) {
+    unsigned mask=(1u<<depth)-1;
+    for (size_t i=0, x=0;x<width;++i) {
+        int left=i ? row[i-1] : 0, up=prev ? prev[i] : 0;
+        int predictor=0;
+        switch (filter) {
+            case 1: predictor=left; break;
+            case 2: predictor=up; break;
+            case 3: predictor=(left+up)/2; break;
+            case 4: predictor=png_paeth(left,up,prev && i ? prev[i-1] : 0); break;
+        }
+        row[i]=(Byte)(row[i]+predictor);
+        for (unsigned bits=8;bits && x<width;bits-=depth,++x)
+            if (((row[i]>>(bits-depth))&mask)>=entries) return false;
+    }
+    return true;
+}
+
 static ImageStatus png_info(Book *b, Media *m) {
     const Byte *p=m->data;
     size_t n=m->size;
@@ -175,7 +205,8 @@ static ImageStatus png_info(Book *b, Media *m) {
         p[26] || p[27] || p[28]>1) return BAD;
     static const Byte channels[]={1,0,3,1,2,0,4};
     size_t packed=0;
-    bool palette=false, ended=false, past_idat=false;
+    unsigned palette=0;
+    bool ended=false, past_idat=false;
     for (size_t at=8;at+12<=n;) {
         size_t len=be32(p+at);
         const Byte *t=p+at+4;
@@ -190,8 +221,9 @@ static ImageStatus png_info(Book *b, Media *m) {
                 break;
             }
             if (!memcmp(t,"PLTE",4)) {
-                if (packed || palette || !len || len%3 || len>768) return BAD;
-                palette=true;
+                if (packed || palette || !len || len%3 || len>768 || color==0 || color==4) return BAD;
+                palette=(unsigned)(len/3);
+                if (color==3 && palette>(1u<<depth)) return BAD;
             } else if (at!=8 && (!(t[0]&32) || !memcmp(t,"acTL",4))) return UNSUPPORTED;
         }
         at+=12+len;
@@ -200,12 +232,12 @@ static ImageStatus png_info(Book *b, Media *m) {
     /* Seven Adam7 passes or one full raster. */
     static const Byte pass[][4]={{0,0,8,8},{4,0,8,8},{0,4,4,8},{2,0,4,4},
                                 {0,2,2,4},{1,0,2,2},{0,1,1,2},{0,0,1,1}};
-    size_t stride[8]={0}, rows[8]={0}, raw=0;
+    size_t stride[8]={0}, rows[8]={0}, widths[8]={0}, raw=0;
     for (unsigned i=p[28]?0:7;i<(p[28]?7u:8u);++i) {
         const Byte *d=pass[i];
         if (m->width<=d[0] || m->height<=d[1]) continue;
-        size_t w=(m->width-d[0]+d[2]-1)/d[2];
-        stride[i]=1+(w*depth*channels[color]+7)/8;
+        widths[i]=(m->width-d[0]+d[2]-1)/d[2];
+        stride[i]=1+(widths[i]*depth*channels[color]+7)/8;
         rows[i]=(m->height-d[1]+d[3]-1)/d[3];
         raw+=stride[i]*rows[i];
     }
@@ -217,8 +249,16 @@ static ImageStatus png_info(Book *b, Media *m) {
         if (!memcmp(p+at+4,"IDAT",4)) { memcpy(buf+pos,p+at+8,len); pos+=len; }
     }
     bool ok=inflate_png(buf,packed,buf+packed,raw);
-    for (unsigned i=0;i<8 && ok;++i)
-        for (size_t y=0;y<rows[i];++y,pos+=stride[i]) if (buf[pos]>4) ok=false;
+    for (unsigned i=0;i<8 && ok;++i) {
+        const Byte *prev=NULL; /* Adam7 predictors restart in each pass. */
+        for (size_t y=0;y<rows[i] && ok;++y,pos+=stride[i]) {
+            Byte *row=buf+pos+1;
+            ok=buf[pos]<=4;
+            if (ok && color==3 && palette<(1u<<depth))
+                ok=png_indices(row,prev,buf[pos],widths[i],depth,palette);
+            prev=row;
+        }
+    }
     free(buf);
     return ok ? GOOD : BAD;
 }
@@ -419,6 +459,7 @@ static ImageStatus jpeg_stream(Book *b, Media *m, Jpeg *j) {
                 quant[i]=(Byte)q;
             }
         } else if (tag==0xdb) {
+            if (!len) return BAD;
             for (size_t k=0;k<len;) {
                 unsigned t=d[k++];
                 if ((t&15)>3 || t>19) return BAD;
@@ -427,6 +468,15 @@ static ImageStatus jpeg_stream(Book *b, Media *m, Jpeg *j) {
                 if (len-k<64*step) return BAD;
                 for (unsigned a=0;a<64;++a,k+=step)
                     if (!(step==2 ? be16(d+k) : d[k])) return BAD;
+            }
+        } else if (tag==0xcc) {
+            /* Even unused DAC tables must contain complete (Tc/Tb, Cs)
+               pairs. DC specifies L <= U, AC a spectral split Kx. */
+            if (!len || len%2) return BAD;
+            for (size_t k=0;k<len;k+=2) {
+                unsigned type=d[k]>>4, id=d[k]&15, value=d[k+1];
+                if (type>1 || id>3) return BAD;
+                if (type ? (!value || value>63) : (value&15)>(value>>4)) return BAD;
             }
         } else if (tag==0xdd) {
             if (len!=2) return BAD;
@@ -461,16 +511,22 @@ static ImageStatus jpeg_stream(Book *b, Media *m, Jpeg *j) {
             }
         } else if (tag==0xda) {
             if (len<6 || !d[0] || d[0]>components || len!=4u+2*d[0]) return BAD;
-            unsigned order[4]={0};
+            unsigned order[4]={0}, blocks=0;
             for (unsigned k=0;k<d[0];++k) {
                 unsigned i=0;
                 while (i<components && ids[i]!=d[1+2*k]) ++i;
                 /* A scan can select a subset, in frame order (not numeric ID order). */
                 if (i==components || (k && i<=order[k-1]) || !(tables&(1u<<quant[i]))) return BAD;
                 order[k]=i;
+                blocks+=j->h[i]*j->v[i];
             }
+            /* A single-component scan always has one block per MCU. */
+            if (d[0]>1 && blocks>10) return BAD;
             ImageStatus status=jpeg_scan(m,j,d,order,&at);
             if (status!=GOOD) return status;
+        } else if (tag!=0xfe && (tag<0xe0 || tag>0xef)) {
+            /* Only COM and APPn carry opaque payloads in this profile. */
+            return BAD;
         }
     }
     return BAD;

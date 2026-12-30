@@ -128,6 +128,24 @@ def attribute_slashes(create, png):
     return path,alts
 
 
+def numeric_references(create, png):
+    # H7. Include the five controls without a replacement in the HTML table.
+    mapped="€\x81‚ƒ„…†‡ˆ‰Š‹Œ\x8dŽ\x8f\x90‘’“”•–—˜™š›œ\x9džŸ"
+    decimal=[f"&#{i};" for i in range(128,160)]
+    hex_refs=[f"&#x{i:X};" for i in range(128,160)]
+    html="<table><caption>X&#x85;&#128;Y</caption>"
+    for refs in (decimal,hex_refs):
+        html+="<tr>"+"".join("<td>"+v for v in refs)
+    html+=('<tr><td>X\x85Y<td>X\x80Y<td><svg><![CDATA[&#133; &#x85; X\x85Y]]></svg>'
+           '<td>A \t&#10;&nbsp; B<td><img alt="'+"".join(decimal)+'"><td>'+
+           img(png).replace('alt="FAKE"','alt="'+"".join(hex_refs)+'"')+"</table>")
+    grid=[list(mapped),list(mapped),["X Y","X\x80Y","&#133; &#x85; X Y","A B",
+                                     "[图片: "+mapped+"]",""]]
+    path=create("c1",html,[("X…€Y",grid,[])],"1 张图片已嵌入（1 份媒体），1 张图片未嵌入")
+    assert [alt for alt,_ in native_shapes(path)[1]]==[mapped]
+    return path,[mapped]
+
+
 def tall_pictures(create):
     # L5. The first row includes the one-pixel sample size and all 14 audit
     # heights. The next two force opposite rounding errors in both directions.
@@ -146,17 +164,44 @@ def tall_pictures(create):
         grid.append([""]*len(sizes)+["A"*n])
     path=create("tall-pictures",html+"</table>",[("Table1",grid,[])],
                 "19 张图片已嵌入（18 份媒体），0 张图片未嵌入")
+    check_vertical(path,expected,[511,408,432,544])
+    return path,expected
+
+
+def high_edges(create):
+    # L5. Keep the audit's unscaled images and ideal positions fixed,
+    # including the neighbouring images that determine the minimum row height.
+    rows=[("th","FAKE",36,[143,497]), ("td","FAKE",28,[390,495]),
+          ("td","",4,[439]), ("td","",4,[440]), ("td","",4,[441]),
+          ("td","",4,[291])]  # Calc's additional rounding of both edges
+    expected=[]
+    html="<table>"
+    grid=[]
+    for r,(tag,text,y,sizes) in enumerate(rows):
+        html+="<tr>"
+        grid.append([text]+[""]*(len(sizes)-1))
+        for c,h in enumerate(sizes):
+            raw=picture("PNG",(48,h),"noise")
+            html+=("<td>" if c else "<"+tag+">"+text)+img(raw)
+            expected.append((c,r,4,4 if c else y,48,h,raw))
+    path=create("high-edges",html+"</table>",[("Table1",grid,[])],
+                "8 张图片已嵌入（8 份媒体），0 张图片未嵌入")
+    check_vertical(path,expected,[507,504,448,449,450,300])
+    return path,expected
+
+
+def check_vertical(path, expected, rows):
     recs,shapes=native_shapes(path)
     heights=[u16(v,6)/15 for k,v in recs if k==0x208]
-    assert heights==[511,408,432,544],heights
+    assert heights==rows,heights
     errors=[]
     for (_,a),(c,r,_,y,_,h,_) in zip(shapes,expected,strict=True):
         assert a[1]==a[5]==c and a[3]==a[7]==r and 0<=a[4]<a[8]<256
-        y1,y2=(a[i]*heights[r]/256 for i in (4,8))
-        errors.extend([abs(y1-y),abs(y2-y-h),abs(y2-y1-h)])
-    assert max(errors)<1,errors
-    print(f"PASS XLS 高行图片纵向端点与高度，最大误差 {max(errors):.4f} px")
-    return path,expected
+        top,bottom=(a[i]*heights[r]/256 for i in (4,8))
+        errors.append((abs(top-y),abs(bottom-y-h),abs(bottom-top-h)))
+    assert all(max(e)<1 for e in errors),errors
+    print(f"PASS XLS {path.stem}，上端点、下端点、高度最大误差",
+          *(round(max(e),4) for e in zip(*errors)),"px")
 
 
 def drawing_group(g):
@@ -378,6 +423,27 @@ def jpeg_scans(create):
     return path, (good,sequential,noise)
 
 
+def codec_boundaries(create):
+    from image_cases import jpeg_boundaries, palette_boundaries
+    for name,kind,fixtures in (("jpeg-blocks","jpeg",jpeg_boundaries),
+                                ("png-indices","png",palette_boundaries)):
+        good,bad=fixtures()
+        for raw in good:
+            pixels(raw)  # independent decoder for the positive controls
+        n,m=len(good),len(bad)
+        html="<table>"+"".join("<tr><td>A"+img(raw,kind)+"B" for raw in good+bad)+"</table>"
+        path=create(name,html,[("Table1",[["AB"]]*n+[["A[图片: FAKE]B"]]*m,[])],
+                    f"{n} 张图片已嵌入（{n} 份媒体），{m} 张图片未嵌入（损坏 {m}，不支持 0，外部 0，超限 0）")
+        shapes=native_shapes(path)[1]
+        assert [a[3] for _,a in shapes]==list(range(n))
+        group,_=drawing_group(list(records(workbook(path))))
+        for (_,fmt,data),raw in zip(children(group[1][2]),good,strict=True):
+            assert fmt==(5 if kind=="jpeg" else 6)
+            (_,_,payload),=children(data[36:])
+            assert payload[17:]==raw
+        print(f"PASS {name}，{n} 张有效图的原始字节与 OBJ，{m} 张异常图均占位并计损坏")
+
+
 def images(expected, example, run, sample):
     def create(name, html, grid, stats):
         src=example(name,html)
@@ -402,8 +468,11 @@ def images(expected, example, run, sample):
     print("PASS PNG 每 76 字符 LF 折行、JPEG 每 76 字符 CRLF 折行，5 张嵌入、4 份媒体")
     data_uris(create)
     slashes,alts=attribute_slashes(create,png)
+    c1,mapped=numeric_references(create,png)
     tall,positions=tall_pictures(create)
+    high,edges=high_edges(create)
     scans,originals=jpeg_scans(create)
+    codec_boundaries(create)
     jpeg_matrix(example,run)
     wide=picture("PNG",(200,90),"orange")
     big=picture("PNG",(1184,400),"green")
@@ -446,11 +515,14 @@ def images(expected, example, run, sample):
     assert "1000 张图片已嵌入（1 份媒体），1 张图片未嵌入" in out and "超限 1" in out
     print("PASS 8 图/格、500 图/表、1000 图/簿与 2 MiB 文件限额")
     def inspect():
-        with ZipFile(slashes.with_suffix(".xlsx")) as z:
-            drawing=ET.fromstring(z.read("xl/drawings/drawing1.xml"))
-            assert [v.get("descr") for v in drawing.iterfind(".//{*}cNvPr")]==alts
+        for path,descriptions in ((slashes,alts),(c1,mapped)):
+            with ZipFile(path.with_suffix(".xlsx")) as z:
+                drawing=ET.fromstring(z.read("xl/drawings/drawing1.xml"))
+                assert [v.get("descr") for v in drawing.iterfind(".//{*}cNvPr")]==descriptions
+        print("PASS C1 全部 32 个十进制与十六进制引用、字面字符、CDATA、表名、占位和对象说明")
         print("PASS 未加引号的 alt 和 src 末尾斜杠、占位、外部计数及 XLS 和 Calc 对象说明")
         check_export(tall,[positions],18)
+        check_export(high,[edges],8)
         check_export(scans,[[(0,0,4,28,20,24,originals[0]),(0,1,4,28,20,24,originals[1]),
                             (0,2,4,28,33,27,originals[2])]],3)
         check_export(pictures,[[(1,1,4,4,24,16,png),(1,1,32,4,20,24,jpg),(2,1,4,4,32,20,gif),
