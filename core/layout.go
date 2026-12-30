@@ -15,17 +15,37 @@ type shape struct {
 // Pixel estimates for Arial 10 at 96 dpi. Wide punctuation needs more
 // space than Latin letters even when its Unicode block is not East Asian.
 func textPixels(s string) int {
+	return measureText(s, false)
+}
+
+func measureText(s string, wrapped bool) int {
 	n := 0
 	for _, r := range s {
 		switch {
 		case unicode.Is(unicode.Mn, r) || r == 0x200d:
+		// The column needs room for font substitution. Once it is full,
+		// estimate line breaks using the advances of common Arial glyphs
+		// so the extra column allowance doesn't accumulate over many lines.
+		case wrapped && (r >= 0x2208 && r <= 0x220d || r >= 0x2295 && r <= 0x229f ||
+			r >= 'А' && r <= 'Я' || strings.ContainsRune("←→↤↦⇄⇆⇌", r)):
+			n += 13
+		case wrapped && (r == '↑' || r == '↓'):
+			n += 9
+		case wrapped && r == '✓':
+			n += 12
 		case r == '\u2e3a': // two-em dash
 			n += 30
 		case r == '\u2e3b': // three-em dash
 			n += 45
-		case r == '‱' || r >= 0x2160 && r <= 0x217f || r >= 0x27f5 && r <= 0x27ff:
-			// Per ten thousand, Roman numerals and long arrows may exceed one em.
+		case r == '‱' || r == '⁂' || r >= 0x2047 && r <= 0x2049 ||
+			r >= 0x2150 && r <= 0x218f || r >= 0x27f5 && r <= 0x27ff ||
+			r >= 0x0460 && unicode.Is(unicode.Cyrillic, r) && unicode.IsUpper(r):
+			// Multiple punctuation, number forms and long arrows may exceed one em.
 			n += 21
+		case r >= 0x1f300 && r <= 0x1faff: // pictographs and emoji
+			n += 18
+		case r == '₩' || r >= '¼' && r <= '¾':
+			n += 16
 		case r >= 0x2100 && r <= 0x214f || r >= 0x2190 && r <= 0x21ff ||
 			r >= 0x2300 && r <= 0x23ff || r >= 0x25a0 && r <= 0x27bf ||
 			r >= 0x2900 && r <= 0x297f || r >= 0x2b00 && r <= 0x2bff:
@@ -38,6 +58,8 @@ func textPixels(s string) int {
 			n += 15
 		case strings.ContainsRune("W@%Ｍ", r):
 			n += 14
+		case unicode.Is(unicode.Cyrillic, r):
+			n += 12
 		case strings.ContainsRune("Mwm&", r):
 			n += 11
 		case strings.ContainsRune(" ilI.,:;!'|", r):
@@ -53,6 +75,42 @@ func textPixels(s string) int {
 
 	return n
 }
+
+// Parse normalizes whitespace to single spaces. A word which does not
+// fit starts on the next line, leaving the previous line's slack unused.
+// Only words wider than a whole line need to be split.
+func wrappedLines(c *Cell, width int, head bool) int {
+	if len(c.images) == 0 && !strings.Contains(c.Text, " ") {
+		return (c.pixels + width - 1) / width
+	}
+	lines, used := 1, 0
+	space := 4
+	if head {
+		space = 5
+	}
+	for word := range strings.SplitSeq(c.Text, " ") {
+		w := measureText(word, len(c.images) > 0)
+		if head {
+			w = (w*11 + 9) / 10
+		}
+		if used > 0 {
+			if used+space+w > width {
+				lines++
+				used = 0
+			} else {
+				used += space
+			}
+		}
+		if w > width {
+			full := (w - 1) / width
+			lines += full
+			w -= full * width
+		}
+		used += w
+	}
+	return max(2, lines)
+}
+
 func colTwips(w int) int { return w*111 - 1 }
 func (s *Sheet) areaWidth(c *Cell) int {
 	twips := 0
@@ -132,12 +190,11 @@ func (s *Sheet) textHeight(c *Cell, head bool) int {
 		}
 		return 20
 	}
-	lines := (pixels + width - 1) / width
+	lines := wrappedLines(c, width, head)
 	height := min(544, lines*20+6)
 	if len(c.images) > 0 {
-		// The conservative column estimate already includes fallback-font
-		// slack. When space is tight, allow 16 px per line (10 pt at 96
-		// dpi plus leading) before shrinking a width-fitted picture.
+		// Allow 16 px per line (10 pt at 96 dpi plus leading) before
+		// shrinking a width-fitted picture.
 		space := 511*c.Down - 8
 		_, ph := imageFit(c, area, space)
 		// Even when the full text cannot fit, leave up to a quarter of
@@ -206,7 +263,7 @@ func (s *Sheet) layout() {
 	if s.count == 0 {
 		return
 	}
-	s.placeImages()
+	s.placeImages(limits)
 }
 func (s *Sheet) horizontal(col, span, px int, right bool) (int, int) {
 	x := px * 15
@@ -299,9 +356,11 @@ func (s *Sheet) imageTargets(i int, c *Cell, h int, targets []verticalTarget) []
 	return targets
 }
 
-// After 24 pixels the fractional part of the Calc origin repeats. Keep
-// the least padding for each possible offset, preferring plans within one
-// pixel. This lets an earlier row absorb a rounding error at the 511 px cap.
+// After 24 pixels the fractional part of the Calc origin repeats.
+const originPeriod = 24
+
+// Keep the least padding for each possible offset, preferring plans
+// within one pixel. An earlier row can absorb errors at the 511 px cap.
 type heightPlan struct {
 	prev                 *heightPlan
 	row, height, padding int
@@ -314,9 +373,9 @@ func (p *heightPlan) better(q *heightPlan) bool {
 
 // Score each target when all heights through its bottom are known. Replay
 // the same candidate's earlier heights and absolute origins for every merge.
-func (s *Sheet) planHeights(ending [][]verticalTarget, starts []bool, base []int, window int) *heightPlan {
+func (s *Sheet) planHeights(ending [][]verticalTarget, ceilings, base []int, window int) *heightPlan {
 	origins := make([]int, len(s.heights))
-	const period = 24
+	const period = originPeriod
 	// Earliest origin that can still affect a score after processing row i.
 	// Targets are appended in sheet order. A row at the height cap still
 	// has to carry the preceding choices through to the bottom endpoint.
@@ -330,7 +389,7 @@ func (s *Sheet) planHeights(ending [][]verticalTarget, starts []bool, base []int
 	}
 	plans := []*heightPlan{{}}
 	for i, targets := range ending {
-		if !starts[i] && len(targets) == 0 {
+		if ceilings[i] == 0 {
 			continue
 		}
 		first := i
@@ -338,7 +397,7 @@ func (s *Sheet) planHeights(ending [][]verticalTarget, starts []bool, base []int
 			first = targets[0].row // appended in sheet order
 		}
 		original := s.heights[i]
-		limit := min(window, 511-original)
+		limit := min(window, ceilings[i]-original)
 		// Encode the individual increments as mixed-radix digits, newest
 		// last. Together with the final phase they recover the origin and
 		// heights of the pending span. Bound the history for long chains,
@@ -346,10 +405,10 @@ func (s *Sheet) planHeights(ending [][]verticalTarget, starts []bool, base []int
 		const maxHistories = 25 * 25
 		histories := 1
 		for j := i; j >= pending[i]; j-- {
-			if !starts[j] && len(ending[j]) == 0 {
+			if ceilings[j] == 0 {
 				continue
 			}
-			choices := 1 + min(window, 511-s.heights[j])
+			choices := 1 + min(window, ceilings[j]-s.heights[j])
 			if histories*choices > maxHistories {
 				break
 			}
@@ -395,7 +454,7 @@ func (s *Sheet) planHeights(ending [][]verticalTarget, starts []bool, base []int
 	return best
 }
 
-func (s *Sheet) placeImages() {
+func (s *Sheet) placeImages(limits []int) {
 	base := make([]int, len(s.Rows)+1)
 	coveredUntil := 0
 	for i, row := range s.Rows {
@@ -438,35 +497,44 @@ func (s *Sheet) placeImages() {
 	// Heights can only grow. Rows below the initial bottom cannot
 	// influence either endpoint, even in a very long merged cell.
 	ending := make([][]verticalTarget, len(s.Rows))
-	starts := make([]bool, len(s.Rows))
+	ceilings := make([]int, len(s.Rows))
 	for _, t := range targets {
 		last, _ := slices.BinarySearch(base, base[t.row]+t.bottom+1)
 		last--
 		ending[last] = append(ending[last], t)
-		if last > t.row {
-			starts[t.row] = true
-		}
+		ceilings[t.row], ceilings[last] = limits[t.row], limits[last]
 		// Both endpoint rows may already be at the cap. Padding anywhere
 		// between them shifts the bottom by the same number of pixels.
 		first, _ := slices.BinarySearch(base, base[t.row]+t.top+1)
 		first--
-		if first < last {
-			starts[first] = true
-		}
+		ceilings[first] = limits[first]
 		if first > t.row+1 {
 			// Wrapped text can push the top into a later row. Padding
 			// before that row moves both endpoints together.
 			before := s.heights[t.row+1 : first]
-			starts[t.row+1+slices.Index(before, slices.Min(before))] = true
+			ceilings[t.row+1+slices.Index(before, slices.Min(before))] = 511
 		}
 		if last > first+1 {
 			middle := s.heights[first+1 : last]
-			starts[first+1+slices.Index(middle, slices.Min(middle))] = true
+			ceilings[first+1+slices.Index(middle, slices.Min(middle))] = 511
 		}
 	}
-	best := s.planHeights(ending, starts, base, 8)
+	best := s.planHeights(ending, ceilings, base, 8)
 	if best.excess > 0 {
-		best = s.planHeights(ending, starts, base, 24)
+		// Outside image spans only the total padding of a text run
+		// matters. One period covers every absolute rounding offset.
+		// Work backwards so long runs need at most 23 candidate rows.
+		room := 0
+		for i := len(limits) - 1; i >= 0; i-- {
+			if limits[i] == 511 {
+				room = originPeriod - 1
+			} else if room > 0 && s.heights[i] < limits[i] {
+				add := min(room, limits[i]-s.heights[i])
+				ceilings[i] = s.heights[i] + add
+				room -= add
+			}
+		}
+		best = s.planHeights(ending, ceilings, base, originPeriod)
 	}
 	for p := best; p.prev != nil; p = p.prev {
 		s.heights[p.row] = p.height

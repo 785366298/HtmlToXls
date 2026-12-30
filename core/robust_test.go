@@ -297,6 +297,32 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 		res := make([]byte, 8)
 		order.PutUint32(res, 72)
 		order.PutUint32(res[4:], 1)
+		check("zero samples", "eXIf", short(0x115, 0), false)
+		check("manufacturer", "eXIf", ascii(0x10f), true)
+		check("manufacturer SHORT", "eXIf", short(0x10f, 2), false)
+		check("bits ASCII", "eXIf", ascii(0x102), false)
+		check("zero bits", "eXIf", short(0x102, 0), false)
+		check("grayscale", "eXIf", two(short(0x102, 8), short(0x115, 1)), true)
+		check("bits disagree with samples", "eXIf", two(short(0x102, 8), short(0x115, 3)), false)
+		// An out-of-line value follows both entries and the next-IFD pointer.
+		bits := entry(0x102, 3, 3, nil, 0)
+		order.PutUint32(bits[18:], 38)
+		rgb := two(bits, short(0x115, 3))
+		for range 3 {
+			rgb = append(rgb, pair[2:]...)
+		}
+		check("RGB bits", "eXIf", rgb, true)
+		check("exposure ASCII", "eXIf", child(ascii(0x829a)), false)
+		check("private exposure outside Exif", "eXIf", ascii(0x829a), true)
+		exposure := entry(0x829a, 5, 1, nil, 0)
+		order.PutUint32(exposure[18:], 44)
+		check("exposure", "eXIf", append(child(exposure), res...), true)
+		check("invalid exposure denominator", "eXIf", append(child(exposure), make([]byte, 8)...), false)
+		for _, ref := range []string{"E\x00", "W\x00", "N\x00", "E", "E\x00\x00"} {
+			check("longitude ref", "eXIf", gps(entry(3, 2, uint32(len(ref)), []byte(ref), 0)), ref == "E\x00" || ref == "W\x00")
+		}
+		check("longitude ref SHORT", "eXIf", gps(short(3, 2)), false)
+		check("tag three outside GPS", "eXIf", short(3, 2), true)
 		for _, field := range []struct{ tag, value uint16 }{{0x103, 1}, {0x106, 2}, {0x115, 3}} {
 			check("image SHORT", "eXIf", short(field.tag, field.value), true)
 			check("image ASCII", "eXIf", ascii(field.tag), false)

@@ -59,8 +59,22 @@ func exifFieldOK(parent, tag uint16, typ, count int, value []byte, order binary.
 		switch tag {
 		case 0x0100, 0x0101: // ImageWidth, ImageLength
 			return dimension()
-		case 0x0103, 0x0106, 0x0115: // Compression, PhotometricInterpretation, SamplesPerPixel
+		case 0x0102: // BitsPerSample, one positive SHORT per sample
+			if typ != 3 || count > 65535 {
+				return false
+			}
+			for i := range count {
+				if order.Uint16(value[2*i:]) == 0 {
+					return false
+				}
+			}
+			return true
+		case 0x0103, 0x0106: // Compression, PhotometricInterpretation
 			return typ == 3 && count == 1
+		case 0x010f: // Make (ASCII termination is checked for all tags)
+			return typ == 2
+		case 0x0115: // SamplesPerPixel
+			return typ == 3 && count == 1 && order.Uint16(value) != 0
 		case 0x011a, 0x011b: // XResolution, YResolution
 			return typ == 5 && count == 1 && order.Uint32(value[4:]) != 0
 		case 0x0128: // ResolutionUnit: none, inch, centimeter
@@ -68,6 +82,8 @@ func exifFieldOK(parent, tag uint16, typ, count int, value []byte, order binary.
 		}
 	case 0x8769: // Exif
 		switch tag {
+		case 0x829a: // ExposureTime
+			return typ == 5 && count == 1 && order.Uint32(value[4:]) != 0
 		case 0xa001: // ColorSpace
 			return typ == 3 && count == 1
 		case 0xa002, 0xa003: // PixelXDimension, PixelYDimension
@@ -79,6 +95,8 @@ func exifFieldOK(parent, tag uint16, typ, count int, value []byte, order binary.
 			return typ == 1 && count == 4
 		case 1: // GPSLatitudeRef, including the ASCII terminator
 			return typ == 2 && count == 2 && (value[0] == 'N' || value[0] == 'S') && value[1] == 0
+		case 3: // GPSLongitudeRef
+			return typ == 2 && count == 2 && (value[0] == 'E' || value[0] == 'W') && value[1] == 0
 		}
 	}
 	return true
@@ -129,6 +147,7 @@ func exifOK(d []byte) bool {
 		}
 		regions = append(regions, region{pos - 2, pos + n*12 + 4, true})
 		var previous uint16
+		bitDepths := 0
 		for j := 0; j < n; j++ {
 			tag, typ := order.Uint16(d[pos:]), int(order.Uint16(d[pos+2:]))
 			if j > 0 && tag <= previous || typ == 0 || typ >= len(sizes) {
@@ -150,6 +169,14 @@ func exifOK(d []byte) bool {
 				regions = append(regions, region{at, at + size, false})
 			}
 			if typ == 2 && d[at+size-1] != 0 || !exifFieldOK(parent, tag, typ, count, d[at:at+size], order) {
+				return false
+			}
+			// Tags are sorted. When both are present in this image IFD,
+			// BitsPerSample precedes the declared SamplesPerPixel.
+			if parent == 0 && tag == 0x0102 {
+				bitDepths = count
+			}
+			if parent == 0 && tag == 0x0115 && bitDepths != 0 && bitDepths != int(order.Uint16(d[at:])) {
 				return false
 			}
 			switch tag {

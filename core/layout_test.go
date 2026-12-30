@@ -7,7 +7,7 @@ import (
 )
 
 func TestWideGlyphs(t *testing.T) {
-	for _, r := range "‱Ⅷ⇔⟺⑳Æ※↔↦↹⇌№☑☐☏▣☂℃℉✓✔✖✿℅™←→⤔⏩⬅⬆⬇⭤⬜⬛⊕∈⊆⊗≔⌘∏∠≪≫ЖШЩЮЫМæœ" {
+	for _, r := range "‱Ⅷ⇔⟺⑳Æ※↔↦↹⇌№☑☐☏▣☂℃℉✓✔✖✿℅™←→⤔⏩⬅⬆⬇⭤⬜⬛⊕∈⊆⊗≔⌘∏∠≪≫ЖШЩЮЫМæœ⁂⁉⅒ↈↀↂ₩😀" {
 		text := "FAKE-" + strings.Repeat(string(r), 30) + "-END"
 		b := parsed(t, tableOf(text+"<td>NEXT"))
 		if err := b.Write(&faultWriter{1 << 20}); err != nil {
@@ -18,6 +18,52 @@ func TestWideGlyphs(t *testing.T) {
 		if c.Text != text || s.widths[0] < 72 || s.widths[0] > 80 ||
 			(strings.ContainsRune("‱Ⅷ⟺", r) && (!c.wrap || s.heights[0] <= 24)) {
 			t.Errorf("%c: width %d, height %d, cell %+v", r, s.widths[0], s.heights[0], c)
+		}
+	}
+}
+
+func TestWordWrapHeight(t *testing.T) {
+	for _, word := range []string{strings.Repeat("0", 42), strings.Repeat("A", 34), strings.Repeat("Ж", 27)} {
+		for _, words := range []int{6, 12, 15, 18} {
+			txt := strings.Repeat(word+" ", words-1) + "N" + string([]rune(word)[5:]) + "-END"
+			for _, mix := range []bool{false, true} {
+				c := Cell{Across: 1, Down: 1, Text: txt, pixels: textPixels(txt)}
+				s := Sheet{Columns: 1}
+				if mix {
+					c.images = []picture{{media: &media{w: 96, h: 96}}}
+					s.count = 1
+				}
+				s.Rows = [][]Cell{{c}}
+				s.layout()
+				h := s.heights[0]
+				if !s.Rows[0][0].wrap || s.Rows[0][0].Text != txt || h < words*16 || h > 511 {
+					t.Errorf("%d words, mix=%t, row height %d", words, mix, h)
+				}
+				if mix {
+					a := s.pictures[0].anchor
+					top, bottom := float64(a[3]*h)/256, float64(a[7]*h)/256
+					if top < float64(words*16+3) || math.Abs(bottom-top-96) > 1 || bottom > float64(h-3) {
+						t.Errorf("%d words, row %d, y %.2f..%.2f", words, h, top, bottom)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestTallMixedImages(t *testing.T) {
+	for _, glyph := range []string{"∈", "Ж", "⊗", "∈Ж⊗"} {
+		txt := "FAKE-" + strings.Repeat(glyph, 700/len([]rune(glyph))) + "-END"
+		c := Cell{Text: txt, pixels: textPixels(txt), Across: 1, Down: 1,
+			images: []picture{{media: &media{w: 96, h: 232}}}}
+		s := Sheet{Columns: 1, count: 1, Rows: [][]Cell{{c}}}
+		s.layout()
+		a := s.pictures[0].anchor
+		h := s.heights[0]
+		w := float64((a[5]-a[1])*colTwips(s.widths[0])) / (15 * 1024)
+		top, bottom := float64(a[3]*h)/256, float64(a[7]*h)/256
+		if h > 511 || top < 16*15 || bottom > float64(h-3) || math.Abs(w-96) > 1 || math.Abs(bottom-top-232) > 1 {
+			t.Errorf("%s: row %d, width %.2f, y %.2f..%.2f", glyph, h, w, top, bottom)
 		}
 	}
 }
@@ -46,14 +92,18 @@ func TestMergedImageHeights(t *testing.T) {
 	cell := func(col, down, h int) Cell {
 		return Cell{Col: col, Across: 1, Down: down, images: []picture{{media: &media{w: 8, h: h}}}}
 	}
-	check := func(lead, merged int, neighbors ...int) {
+	check := func(prefix string, lead, merged int, neighbors ...int) {
 		t.Helper()
 		var s Sheet
 		s.Columns = 2
 		var source []int
+		if prefix != "" {
+			s.Header = prefix == "th"
+			s.Rows = append(s.Rows, []Cell{{Across: 1, Down: 1, Text: "FAKE", pixels: textPixels("FAKE")}})
+		}
 		if lead > 0 {
+			source = append(source, len(s.Rows))
 			s.Rows = append(s.Rows, []Cell{cell(0, 1, lead)})
-			source = append(source, 0)
 		}
 		mergeIndex := len(source)
 		source = append(source, len(s.Rows))
@@ -110,15 +160,18 @@ func TestMergedImageHeights(t *testing.T) {
 		{831, 440, 434}, {501, 440, 438}, {683, 440, 439},
 		{532, 503, 0, 503}, {805, 441, 437, 0, 0}, {1250, 441, 437, 439},
 	} {
-		check(0, group[0], group[1:]...)
+		check("", 0, group[0], group[1:]...)
 	}
 	// Leading padding can change the merge origin even when the
 	// third row's absolute position remains the same.
 	for _, lead := range []int{0, 16} {
 		for _, h := range []int{1020, 1022, 1024} {
-			check(lead, h, 502, 503, 503)
+			check("", lead, h, 502, 503, 503)
 		}
 	}
+	// All image rows are full. Only the text row can move the grid.
+	check("td", 0, 1019, 503, 503, 503)
+	check("th", 503, 1019, 503, 503, 503)
 }
 
 func TestEightImageWidths(t *testing.T) {
