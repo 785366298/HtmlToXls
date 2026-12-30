@@ -483,6 +483,33 @@ def codec_boundaries(create):
         print(f"PASS {name}，{n} 张有效图的原始字节与 OBJ，{m} 张异常图均占位并计损坏")
 
 
+def v115_media_regressions(create):
+    """M13, M14 and L9 fixed fixtures with explicit status/count checks."""
+    from image_cases import chunk
+    png=base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8Dw"
+        "HwAFAAH/iZk9HQAAAABJRU5ErkJggg==")
+    unknown=chunk(b"faKe",b"FAKE")
+    legal_pre=png[:33]+unknown+png[33:]
+    legal_post=png[:-12]+unknown+png[-12:]
+    bad_punct=png[:33]+chunk(b"fa!e",b"FAKE")+png[33:]
+    bad_digit=png[:-12]+chunk(b"f1Ke",b"FAKE")+png[-12:]
+    bad_leading=png[:33]+chunk(b"9aKe",b"FAKE")+png[33:]
+    bad_ihdr=png[:8]+png[8:33]+png[8:]
+    gif=base64.b64decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAkQBADs=")
+    gif_extra=gif[:-5]+bytes.fromhex("0444014401003b")
+    raws=[png,legal_pre,legal_post,gif,bad_punct,bad_digit,bad_leading,bad_ihdr,gif_extra]
+    html="<table><tr>"+"".join("<td>"+img(raw,"gif" if i in (3,8) else "png") for i,raw in enumerate(raws))+"</table>"
+    good=4
+    bad=len(raws)-good
+    grid=[[""]*good+["[图片: FAKE]"]*bad]
+    path=create("v115-media-regressions",html,[("Table1",grid,[])],
+               f"{good} 张图片已嵌入（{good} 份媒体），{bad} 张图片未嵌入"
+               f"（损坏 {bad}，不支持 0，外部 0，超限 0）")
+    print("PASS v1.1.5 PNG 非法块名/重复 IHDR、GIF 结束码尾随数据和正常 GIF 回归")
+    return path
+
+
 def images(expected, example, run, sample):
     def create(name, html, grid, stats):
         src=example(name,html)
@@ -513,6 +540,7 @@ def images(expected, example, run, sample):
     merged=list(wide_pictures(create))
     scans,originals=jpeg_scans(create)
     codec_boundaries(create)
+    v115_media_regressions(create)
     jpeg_matrix(example,run)
     wide=picture("PNG",(200,90),"orange")
     big=picture("PNG",(1184,400),"green")

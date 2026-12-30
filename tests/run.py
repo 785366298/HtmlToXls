@@ -43,11 +43,11 @@ def release_metadata():
             continue
         text=path.read_text(encoding="utf-8")
         if name not in ("scripts/resources.py","HtmlToXls.manifest"):
-            assert "HtmlToXls v1.1.4" in text,name
-            assert set(re.findall(r"\bv1(?:\.\d+)+\b",text))=={"v1.1.4"},name
+            assert "HtmlToXls v1.1.5" in text,name
+            assert set(re.findall(r"\bv1(?:\.\d+)+\b",text))=={"v1.1.5"},name
         versions=set(re.findall(r"\b1\.\d+\.\d+\.\d+\b",text))
         if name in ("TASK.md","progress-v11.md","scripts/resources.py","scripts/check_pe.py","HtmlToXls.manifest"):
-            assert versions=={"1.1.4.0"},name
+            assert versions=={"1.1.5.0"},name
         else:
             assert not versions,name
         if name=="progress-v11.md":
@@ -165,6 +165,7 @@ def validation():
             "</style>12345678901234567890", "-</script>")]
         bad += ["</script>"+table("X"), table("X")+"</style>",
                 "<table><caption><b>A</i></caption><tr><td>B</table>"]
+        bad.append(table("A<x-示例>X</x-别名>B"))
         for case in bad:
             src.write_bytes(case if isinstance(case, bytes) else case.encode())
             message = run(src, dst, status=1)
@@ -190,7 +191,10 @@ def validation():
 def fidelity():
     cases = [
         ("A<script.x-f>F</script.x-f>B<script>0</script>C", "AFBC"),
+        ("A<script>const x=\"<!--<script></script>FAKE<td>Y<script>-->\";</script>B", "AB"),
+        ("A<svg><foreignObject><div><script>const x=\"<!--<script></script>FAKE<td>Y<script>-->\";</script></div></foreignObject></svg>B", "AB"),
         ("A<td.foo>FAKE</td.foo>B<my-el>C</my-el>", "AFAKEBC"),
+        ("A<x-示例>X</x-示例>B<x-a.é>Y</x-a.é><x-😀>Z</x-😀>", "AXBYZ"),
         ("A<svg><text><![CDATA[FAKE<&amp;>]]></text></svg>B", "AFAKE<&amp;>B"),
         ('A<svg><style type="text/css"/><title>X</title></svg>B', "AXB"),
         ("A<svg><script /><title>X</title></svg>B", "AXB"),
@@ -361,6 +365,9 @@ def fixtures():
         html="<table>"+"".join("<tr>"+("<th>" if i==0 else "<td>")+
                 ("<th>" if i==0 else "<td>").join(row) for i,row in enumerate(grid))+"</table>"
         add(name,html,[("Table1",grid,[])])
+    percent = "FAKE-" + "%20"*15 + "-END"
+    add("percent-width", "<table><tr><td>"+percent+"<td>NEXT</table>",
+        [("Table1", [[percent, "NEXT"]], [])])
     for path in expected:
         check_format(path)
     print("PASS CFB 链、BIFF8 BOF、文本格式、列宽、加粗、冻结窗格、BLANK")

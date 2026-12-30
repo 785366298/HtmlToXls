@@ -331,7 +331,8 @@ def layout_checks():
                 assert fill[0].get("patternType")=="solid" and fill[0][0].get("rgb")=="FF000080"
     targets = {"display":["FAKEWWWWMMMM88WW","FAKEWM@example.com","FAKEWWWWWWWWWWWW"],
                "head":["FAKEWWWWWWWWWWWW"]*2,
-               "synthetic":["FAKESECRETEXAMPLE000","FAKESECRETEXAMPLE111"]}
+               "synthetic":["FAKESECRETEXAMPLE000","FAKESECRETEXAMPLE111"],
+               "percent-width":["FAKE-"+"%20"*15+"-END"]}
     calc([BUILD/(name+".xls") for name in targets],"pdf")
     for name, wanted in targets.items():
         text=subprocess.check_output(["pdftotext","-layout",BUILD/(name+".pdf"),"-"],text=True)

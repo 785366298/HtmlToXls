@@ -26,7 +26,7 @@ for name in ("GetOpenFileNameW", "GetSaveFileNameW", "CreateThread", "DragQueryF
 if not __debug__:
     raise RuntimeError("PE verification requires assertions")
 data = exe.read_bytes()
-assert "HtmlToXls v1.1.4\0".encode("utf-16le") in data
+assert "HtmlToXls v1.1.5\0".encode("utf-16le") in data
 pe = struct.unpack_from("<I",data,60)[0]
 count = struct.unpack_from("<H",data,pe+6)[0]
 table = pe+24+struct.unpack_from("<H",data,pe+20)[0]
@@ -72,7 +72,7 @@ for j,n in enumerate((16,24,32,48,256)):
         assert im.size==(n,n) and im.mode=="RGBA"
 v=payload(16,1)
 assert struct.unpack_from("<6I",v,40)==(0xfeef04bd,0x10000,0x10001,0x40000,0x10001,0x40000)
-for field,expected in (("FileVersion","1.1.4.0"), ("ProductVersion","1.1.4.0"),
+for field,expected in (("FileVersion","1.1.5.0"), ("ProductVersion","1.1.5.0"),
                        ("OriginalFilename","HtmlToXls.exe")):
     key=(field+"\0").encode("utf-16le")
     offset=v.index(key)
@@ -80,9 +80,9 @@ for field,expected in (("FileVersion","1.1.4.0"), ("ProductVersion","1.1.4.0"),
     start=(offset+len(key)+3)&~3
     assert v[start:start+2*length].decode("utf-16le")==expected+"\0",field
 app=ET.fromstring(payload(24,1))
-assert app.find("{*}assemblyIdentity").get("version")=="1.1.4.0"
+assert app.find("{*}assemblyIdentity").get("version")=="1.1.5.0"
 assert app.find(".//{*}dpiAwareness").text.startswith("PerMonitorV2")
 assert any(a.get("name")=="Microsoft.Windows.Common-Controls" and a.get("version")=="6.0.0.0"
            for a in app.iterfind(".//{*}assemblyIdentity"))
 print("PASS objdump: pei-x86-64, Windows GUI,", ", ".join(sorted(dlls)))
-print("PASS PE 资源、v1.1.4 标题、文件/产品/清单版本 1.1.4.0、5 种图标、PerMonitorV2、Common Controls v6")
+print("PASS PE 资源、v1.1.5 标题、文件/产品/清单版本 1.1.5.0、5 种图标、PerMonitorV2、Common Controls v6")

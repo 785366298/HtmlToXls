@@ -192,6 +192,13 @@ static bool png_indices(Byte *row, const Byte *prev, unsigned filter,
     return true;
 }
 
+static bool png_chunk_type(const Byte *type) {
+    for (unsigned i=0;i<4;++i)
+        if (!((type[i]>='A' && type[i]<='Z') ||
+              (type[i]>='a' && type[i]<='z'))) return false;
+    return true;
+}
+
 static ImageStatus png_info(Book *b, Media *m) {
     const Byte *p=m->data;
     size_t n=m->size;
@@ -207,12 +214,16 @@ static ImageStatus png_info(Book *b, Media *m) {
     size_t packed=0;
     unsigned palette=0;
     enum { BEFORE_IDAT, IN_IDAT, AFTER_IDAT } phase=BEFORE_IDAT;
-    bool ended=false, transparency=false;
+    bool ended=false, transparency=false, ihdr=false;
     for (size_t at=8;at+12<=n;) {
         size_t len=be32(p+at);
         const Byte *t=p+at+4;
+        if (!png_chunk_type(t)) return BAD;
         if (len>n-at-12 || crc32(t,len+4)!=be32(t+4+len)) return BAD;
-        if (!memcmp(t,"IDAT",4)) {
+        if (!memcmp(t,"IHDR",4)) {
+            if (at!=8 || ihdr || len!=13) return BAD;
+            ihdr=true;
+        } else if (!memcmp(t,"IDAT",4)) {
             if (phase==AFTER_IDAT || (color==3 && !palette)) return BAD;
             phase=IN_IDAT; /* Even an empty chunk starts the consecutive run. */
             packed+=len;
@@ -242,7 +253,7 @@ static ImageStatus png_info(Book *b, Media *m) {
         }
         at+=12+len;
     }
-    if (!ended || !packed) return BAD;
+    if (!ihdr || !ended || !packed) return BAD;
     /* Seven Adam7 passes or one full raster. */
     static const Byte pass[][4]={{0,0,8,8},{4,0,8,8},{0,4,4,8},{2,0,4,4},
                                 {0,2,2,4},{1,0,2,2},{0,1,1,2},{0,0,1,1}};
@@ -596,7 +607,12 @@ static bool lzw(Dictionary *dict, Bits *r, unsigned min, Byte *pixels, size_t n)
     while (!r->bad) {
         unsigned code=bits(r,width);
         if (r->bad) break;
-        if (code==stop) return at==n;
+        if (code==stop) {
+            /* Bits left in the final data byte are legal GIF padding.  A
+               subsequent byte means the image stream continued after EOI,
+               which is malformed even when the first frame is complete. */
+            return at==n && (r->bit+7)/8==r->end/8;
+        }
         if (code==clear) { next=stop+1; width=min+1; old=stop; continue; }
         if (code>next || (code==next && old==stop)) return false;
         unsigned cur=code, sp=0;

@@ -23,9 +23,9 @@ def block(key, value=b"", children=(), text=True):
 
 def version():
     fixed = pack("<13I",0xfeef04bd,0x10000,0x10001,0x40000,0x10001,0x40000,0x3f,0,0x40004,1,0,0,0)
-    fields = dict(FileDescription="HTML 表格转 Excel 工作簿", FileVersion="1.1.4.0",
+    fields = dict(FileDescription="HTML 表格转 Excel 工作簿", FileVersion="1.1.5.0",
                   InternalName="HtmlToXls", OriginalFilename="HtmlToXls.exe",
-                  ProductName="HtmlToXls", ProductVersion="1.1.4.0")
+                  ProductName="HtmlToXls", ProductVersion="1.1.5.0")
     table = block("080404B0",children=[block(k,wide(v)) for k,v in fields.items()])
     lang = block("Translation",pack("<HH",0x804,1200),text=False)
     return block("VS_VERSION_INFO",fixed,[block("StringFileInfo",children=[table]),
