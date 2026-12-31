@@ -352,6 +352,52 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 		check("speed denominator", "eXIf", gps(rational(13, zero)), false)
 		check("speed count", "eXIf", gps(rational(13, res, res)), false)
 		check("speed type", "eXIf", gps(short(13, 1)), false)
+		for _, tc := range []struct {
+			tag     uint16
+			options string
+		}{
+			{9, "AV"}, {10, "23"}, {12, "KMN"}, {14, "TM"}, {16, "TM"}, {23, "TM"}, {25, "KMN"},
+		} {
+			for _, code := range tc.options + "X" {
+				value := []byte{byte(code), 0}
+				check(fmt.Sprintf("GPS reference %d/%c", tc.tag, code), "eXIf",
+					gps(entry(tc.tag, 2, 2, value, 0)), code != 'X')
+			}
+			check("GPS reference type", "eXIf", gps(short(tc.tag, 1)), false)
+			check("GPS reference count", "eXIf", gps(entry(tc.tag, 2, 3, []byte{tc.options[0], 0, 0}, 0)), false)
+			check("private reference outside GPS", "eXIf", ascii(tc.tag), true)
+		}
+		for _, tag := range []uint16{11, 15, 17, 24, 26, 31} {
+			check("GPS fractional value", "eXIf", gps(rational(tag, fraction(719, 2))), true)
+			check("GPS large denominator", "eXIf", gps(rational(tag, fraction(0xffffffff, 0xffffffff))), true)
+			check("GPS denominator", "eXIf", gps(rational(tag, fraction(3, 0))), false)
+			check("GPS value type", "eXIf", gps(short(tag, 42)), false)
+			check("GPS value count", "eXIf", gps(rational(tag, res, res)), false)
+			angle := tag == 15 || tag == 17 || tag == 24
+			check("GPS 360 boundary", "eXIf", gps(rational(tag, fraction(720, 2))), !angle)
+		}
+		// The out-of-line value starts after both one-entry directories.
+		gpsValue := func(tag, typ uint16, data string) []byte {
+			d := entry(tag, typ, uint32(len(data)), nil, 0)
+			order.PutUint32(d[18:], 44)
+			return gps(append(d, data...))
+		}
+		for _, date := range []string{"2024:02:29\x00", "2025:02:29\x00", "2024-02-29\x00", "2024\x00", "2024:02:29X"} {
+			check("GPS date", "eXIf", gpsValue(29, 2, date), date == "2024:02:29\x00")
+		}
+		check("GPS date type", "eXIf", gps(short(29, 2024)), false)
+		check("private date outside GPS", "eXIf", short(29, 2024), true)
+		for _, tag := range []uint16{8, 18} {
+			check("GPS text", "eXIf", gpsValue(tag, 2, "FAKE\x00"), true)
+			check("GPS text type", "eXIf", gps(short(tag, 1)), false)
+		}
+		for _, tag := range []uint16{27, 28} {
+			check("GPS encoded data", "eXIf", gpsValue(tag, 7, "ASCII\x00\x00\x00FAKE"), true)
+			check("GPS truncated character code", "eXIf", gpsValue(tag, 7, "ASCII"), false)
+		}
+		for _, v := range []uint16{0, 1, 2} {
+			check("GPS differential", "eXIf", gps(short(30, v)), v < 2)
+		}
 		hour, minute, second := fraction(23, 1), fraction(59, 1), fraction(113, 2)
 		check("GPS time", "eXIf", gps(rational(7, hour, minute, second)), true)
 		check("GPS leap second", "eXIf", gps(rational(7, hour, minute, fraction(60, 1))), true)

@@ -23,7 +23,24 @@ func textPixels(s string) int {
 	return n
 }
 
+// The fallback fonts have large differences even between adjacent
+// syllabics. Keep column padding out of the per-word advances.
+func fallbackWidths(r rune) (int, int) {
+	switch {
+	case r >= 0x1400 && r < 0x1400+rune(len(syllabics)):
+		m := syllabics[r-0x1400]
+		return int(m.regular), int(m.bold)
+	case r >= 0x1c90 && r < 0x1c90+rune(len(mtavruli)):
+		m := mtavruli[r-0x1c90]
+		return int(m.regular), int(m.bold)
+	}
+	return 0, 0
+}
+
 func glyphPixels(r rune) int {
+	if regular, bold := fallbackWidths(r); regular > 0 {
+		return max(10, (max(regular, bold)+lineScale-1)/lineScale+1)
+	}
 	switch {
 	case unicode.Is(unicode.Mn, r) || r == 0x200d:
 		return 0
@@ -41,8 +58,8 @@ func glyphPixels(r rune) int {
 	case r >= 0x2e0e && r <= 0x2e11 || strings.ContainsRune("⸦⸧⹃Ⓜ", r):
 		// Wide editorial marks and circled M in the fallback font.
 		return 18
-	case r >= 0x140c && r <= 0x141a || strings.ContainsRune("ԹԽԾՊՓՠախպտփֆևდთლრფჶᴂᴔⱮⱲⱳ", r):
-		// Syllabics and wide Armenian, Georgian and Latin forms.
+	case r >= 'Ḿ' && r <= 'ṃ' || strings.ContainsRune("ԹԽԾՊՓՠախպտփֆևდთლრფჶᴂᴔᵫᵯᵺⱮⱲⱳ", r):
+		// Wide Armenian, Georgian and Latin forms.
 		return 16
 	case r == '‱' || r == '⁂' || r >= 0x2047 && r <= 0x2049 ||
 		r >= 0x2150 && r <= 0x218f || r >= 0x27f5 && r <= 0x27ff ||
@@ -85,79 +102,125 @@ func glyphPixels(r rune) int {
 // (glyphPixels) must not accumulate across all the words in a line.
 const lineScale = 100
 
+// A bold stem does not add the same percentage to each glyph. In
+// particular two words of narrow letters can fit side by side only in
+// regular weight. Use separate advances for the measured faces.
+func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
+	weight := func(regular, bold int) int {
+		if head {
+			return bold
+		}
+		return regular
+	}
+	if regular, bold := fallbackWidths(r); regular > 0 {
+		return weight(regular, bold), 0
+	}
+	switch r {
+	case 'a', 'e', '_', '€', 'à', 'á', 'â', 'ã', 'ä', 'å', 'è', 'é', 'ê', 'ë':
+		return weight(738, 742), 0
+	case 'b', 'd', 'g', 'h', 'n', 'o', 'p', 'q', 'u', 'L', 'Ł', 'ñ', 'ò', 'ó', 'ô', 'õ', 'ö', 'ù', 'ú', 'û', 'ü':
+		return weight(738, 815), 0
+	case 'c', 'J', 'k', 's', 'v', 'x', 'y', 'ç', 'ý', 'ÿ':
+		return weight(665, 742), 0
+	case 'z':
+		return 665, 0
+	case 'f', 't', '!', ':', ';':
+		return weight(370, 445), 0
+	case 'I', '.', ',':
+		return 370, 0
+	case 'r':
+		return weight(445, 520), 0
+	case 'i', 'j', 'l':
+		return weight(295, 370), 0
+	case 'A', 'B', 'K':
+		return weight(900, 963), 0
+	case 'E', 'P', 'S', 'V', 'X', 'Y', 'Ε':
+		return 900, 0
+	case 'C', 'D', 'H', 'N', 'R', 'U':
+		return 960, 0
+	case 'w':
+		return weight(960, 1040), 0
+	case 'G', 'O', 'Q', 'Ø':
+		return 1030, 0
+	case 'F', 'T', 'Z', 'ß':
+		return 815, 0
+	case 'M':
+		return 1100, 0
+	case 'm', 'ḿ', 'ṁ', 'ṃ', 'ᵯ':
+		return weight(1100, 1190), 0
+	case 'Д':
+		return weight(905, 950), 0
+	case 'α':
+		return weight(772, 820), 0
+	case 'β':
+		return weight(768, 815), 0
+	case 'θ':
+		return weight(742, 725), 0
+	case 'σ':
+		return weight(825, 915), 0
+	case 'Ɱ':
+		return weight(1200, 1260), 0
+	case 'Խ':
+		return weight(1230, 1290), 0
+	case '⸎':
+		return 1390, 0
+	}
+	switch {
+	case r >= '0' && r <= '9':
+		return weight(738, 742), 0
+	case r == 'W' || r == 'Ŵ' || r == 'œ' || r >= 'Ẁ' && r <= 'Ẉ' && unicode.IsUpper(r):
+		advance = 1250
+	case strings.ContainsRune("ɯɰɱ", r):
+		advance = 1100
+	case r == 'Æ' || r == 'Œ':
+		advance = 1325
+	case r == 'Ψ':
+		advance = 1110
+	case r == 'Ω':
+		advance = 995
+	case r == 'Ж':
+		advance = 1250
+	case r == 'Ш':
+		advance, flowAdjustment = 1220, 80
+	case r == 'Ю':
+		advance = 1340
+	case r >= 0x2208 && r <= 0x220d:
+		advance, flowAdjustment = 1150, 50
+	case r >= 0x2295 && r <= 0x229f || strings.ContainsRune("↤↦⇄⇆⇌", r):
+		advance, flowAdjustment = 1110, 90
+	case r == '↑' || r == '↓':
+		advance, flowAdjustment = 665, 185
+	case r == '✓':
+		advance, flowAdjustment = 1110, 40
+	case r == '←' || r == '→':
+		advance, flowAdjustment = 1325, -25
+	case r >= 'А' && r <= 'Я':
+		advance = 1300
+	case unicode.Is(unicode.Han, r) || r == '‐':
+		// U+2010 can occupy a full ideograph in a CJK run.
+		advance = 1330
+	default:
+		advance = glyphPixels(r) * lineScale
+	}
+	if head {
+		advance, flowAdjustment = (advance*11+9)/10, flowAdjustment*11/10
+	}
+	return advance, flowAdjustment
+}
+
 func segmentWidth(s string, width int, head bool) int {
 	advance, flowAdjustment := 0, 0
 	for _, r := range s {
-		switch {
-		case r >= '0' && r <= '9' || strings.ContainsRune("abdeghnopquLŁ€", r):
-			advance += 738
-		case strings.ContainsRune("cJksvxz", r):
-			advance += 665
-		case r == 'f' || r == 'I':
-			advance += 370
-		case r == 'r':
-			advance += 445
-		case r == 'i' || r == 'j' || r == 'l':
-			advance += 295
-		case strings.ContainsRune("ABEKPSVXY", r):
-			advance += 900
-		case strings.ContainsRune("CDHNU", r):
-			advance += 960
-		case strings.ContainsRune("GOQ", r):
-			advance += 1030
-		case r == 'F' || r == 'T':
-			advance += 815
-		case r == 'W' || r == 'Ŵ' || r == 'œ' || r >= 'Ẁ' && r <= 'Ẉ' && unicode.IsUpper(r):
-			advance += 1250
-		case strings.ContainsRune("Mmɯɰɱ", r):
-			advance += 1100
-		case r == 'Æ' || r == 'Œ':
-			advance += 1325
-		case r == 'Ψ':
-			advance += 1110
-		case r == 'Ω':
-			advance += 995
-		case r == 'Ж':
-			advance += 1250
-		case r == 'Ш':
-			advance += 1220
-			flowAdjustment += 80
-		case r == 'Ю':
-			advance += 1340
-		case r >= 0x2208 && r <= 0x220d:
-			advance += 1150
-			flowAdjustment += 50
-		case r >= 0x2295 && r <= 0x229f || strings.ContainsRune("↤↦⇄⇆⇌", r):
-			advance += 1110
-			flowAdjustment += 90
-		case r == '↑' || r == '↓':
-			advance += 665
-			flowAdjustment += 185
-		case r == '✓':
-			advance += 1110
-			flowAdjustment += 40
-		case r == '←' || r == '→':
-			advance += 1325
-			flowAdjustment -= 25
-		case r >= 'А' && r <= 'Я':
-			advance += 1300
-		case unicode.Is(unicode.Han, r) || r == '‐':
-			// U+2010 can occupy a full ideograph in a CJK run.
-			advance += 1330
-		default:
-			advance += glyphPixels(r) * lineScale
-		}
-	}
-	weight := 10
-	if head {
-		weight = 11
+		a, adjustment := segmentAdvance(r, head)
+		advance += a
+		flowAdjustment += adjustment
 	}
 	// Long unbroken symbol runs use separate estimates for fallback
 	// fonts and the space lost at a character break on each line.
-	if advance*weight > width*10 {
+	if advance > width {
 		advance += flowAdjustment
 	}
-	return (advance*weight + 9) / 10
+	return advance
 }
 
 // A space disappears at a line break. A hyphen or slash stays on the

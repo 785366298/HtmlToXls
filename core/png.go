@@ -8,6 +8,7 @@ import (
 	"io"
 	"math/big"
 	"sort"
+	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -113,20 +114,23 @@ func exifFieldOK(parent, tag uint16, typ, count int, value []byte, order binary.
 			return dimension()
 		}
 	case 0x8825: // GPS
+		ref := func(allowed string) bool {
+			return typ == 2 && count == 2 && value[1] == 0 && strings.IndexByte(allowed, value[0]) >= 0
+		}
 		switch tag {
 		case 0: // GPSVersionID
 			return typ == 1 && count == 4
 		case 1, 19: // GPSLatitudeRef, GPSDestLatitudeRef
-			return typ == 2 && count == 2 && (value[0] == 'N' || value[0] == 'S') && value[1] == 0
+			return ref("NS")
 		case 2, 20: // GPSLatitude, GPSDestLatitude
 			return typ == 5 && count == 3 && gpsCoordinateOK(value, order, 90)
 		case 3, 21: // GPSLongitudeRef, GPSDestLongitudeRef
-			return typ == 2 && count == 2 && (value[0] == 'E' || value[0] == 'W') && value[1] == 0
+			return ref("EW")
 		case 4, 22: // GPSLongitude, GPSDestLongitude
 			return typ == 5 && count == 3 && gpsCoordinateOK(value, order, 180)
 		case 5: // GPSAltitudeRef
 			return typ == 1 && count == 1 && value[0] <= 3
-		case 6, 13: // GPSAltitude, GPSSpeed
+		case 6, 11, 13, 26, 31: // Altitude, DOP, Speed, DestDistance, HPositioningError
 			return rational()
 		case 7: // GPSTimeStamp: three unsigned rationals in UTC.
 			if typ != 5 || count != 3 {
@@ -140,6 +144,28 @@ func exifFieldOK(parent, tag uint16, typ, count int, value []byte, order binary.
 				}
 			}
 			return true
+		case 8, 18: // GPSSatellites, GPSMapDatum
+			return typ == 2
+		case 9: // GPSStatus
+			return ref("AV")
+		case 10: // GPSMeasureMode
+			return ref("23")
+		case 12, 25: // GPSSpeedRef, GPSDestDistanceRef
+			return ref("KMN")
+		case 14, 16, 23: // GPSTrackRef, GPSImgDirectionRef, GPSDestBearingRef
+			return ref("TM")
+		case 15, 17, 24: // GPSTrack, GPSImgDirection, GPSDestBearing
+			return rational() && uint64(order.Uint32(value)) < 360*uint64(order.Uint32(value[4:]))
+		case 27, 28: // GPSProcessingMethod, GPSAreaInformation, including character code
+			return typ == 7 && count >= 8
+		case 29: // GPSDateStamp, UTC date only
+			if typ != 2 || count != 11 || value[10] != 0 {
+				return false
+			}
+			_, err := time.Parse("2006:01:02", string(value[:10]))
+			return err == nil
+		case 30: // GPSDifferential
+			return typ == 3 && count == 1 && order.Uint16(value) <= 1
 		}
 	}
 	return true

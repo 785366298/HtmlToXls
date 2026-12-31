@@ -1,9 +1,9 @@
 """End-to-end checks using independent CFB/BIFF reads and Calc export."""
 import base64
 import io
-import os
 import posixpath
 import re
+import sys
 import struct
 import subprocess
 import tempfile
@@ -12,6 +12,9 @@ from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
 from PIL import Image, ImageChops
+
+sys.path.insert(0, str(Path("tests").resolve()))
+from calc_export import export
 
 BUILD = Path("build")
 READ = BUILD / "readback"
@@ -105,19 +108,28 @@ def check_biff(path, n, pics, media):
         return payload
 
 
-def calc(files, fmt):
-    for f in files:
-        (READ / (f.stem+"."+fmt)).unlink(missing_ok=True)
-    with tempfile.TemporaryDirectory(dir=BUILD, prefix="profile-") as profile:
-        env = os.environ.copy()
-        env["LD_PRELOAD"] = str((BUILD / "lo_local.so").resolve())
-        env["SAL_USE_VCLPLUGIN"] = "svp"
-        args = ["libreoffice", "-env:UserInstallation="+Path(profile).resolve().as_uri(),
-                "--headless", "--convert-to", fmt, "--outdir", READ, *files]
-        result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=100)
-        for f in files:
-            dest = READ / (f.stem+"."+fmt)
-            assert result.returncode == 0 and dest.exists(), (f, result.stdout, result.stderr)
+def calc(files, fmt, *, output=None, timeout=100):
+    return export(files, fmt, READ if output is None else output, timeout=timeout)
+
+
+def check_calc_retry(source):
+    with tempfile.TemporaryDirectory(dir=BUILD, prefix="retry-") as temp:
+        output = Path(temp)
+        pdf = output / (source.stem+".pdf")
+        lock = output / (".~lock."+pdf.name+"#")
+        marker = b",FAKE,EXAMPLE,01.01.2026 12:00,;"
+        lock.write_bytes(marker)
+        pdf.write_bytes(b"previous")
+        try:
+            calc([source], "pdf", output=output, timeout=0)
+        except subprocess.TimeoutExpired:
+            assert pdf.read_bytes() == b"previous" and lock.read_bytes() == marker
+        else:
+            raise AssertionError("expected an interrupted Calc export")
+        calc([source], "pdf", output=output)
+        assert pdf.read_bytes().startswith(b"%PDF-") and lock.read_bytes() == marker
+        assert len(pdf_pages(pdf)) == 1
+    print("Calc retry: timeout preserved previous output, fresh PDF despite existing lock")
 
 
 def pdf_pages(pdf):
@@ -206,6 +218,7 @@ def tag(data, alt="FAKE"):
 sample = convert("synthetic", report=[1, 3, 1, 1, 0, 0, 0, 0, 0, 0])
 png = base64.b64decode(re.search(rb"base64,([^\"]+)", SAMPLE.read_bytes())[1])
 assert png in check_biff(sample, 1, 1, 1)
+check_calc_retry(sample)
 
 a = make_image(32, 40)
 b = make_image(48, 33, "JPEG", "red", progressive=True)
@@ -240,6 +253,7 @@ texts.extend("FAKE-"+g*n+"-END" for g in extra for n in (30, 45))
 visible.extend("FAKE-"+g*(45 if g in "Ψ₪" else 30)+"-EHD" for g in extra)
 extended = ["FAKE-"+g*(30 if g in "℻⁗" else 42) for g in "ƜƢɯɰɱʣʥẀẂẄẆẈ℻⁗Ŵ"]
 extended.extend("FAKE-"+g*(30 if g in "⸎⸏Ⓜ" else 42) for g in "ԽախպლᐌᐒᐓᴂᴔⱮⱲⱳ⸎⸏Ⓜ")
+extended.extend("FAKE-"+g*41 for g in "ᐫᐮᑃᓊᓜᓨᔞᔡᘵᘻᙜᲓḿṂᵯ")
 texts.extend(prefix+"-END" for prefix in extended)
 visible.extend(prefix+"-EHD" for prefix in extended)
 texts.extend(visible)
@@ -294,7 +308,10 @@ with ZipFile(READ / "multi.xlsx") as z:
         assert img.size == expected.size and img.convert("RGB").tobytes() == expected.convert("RGB").tobytes()
         assert max(abs(w-img.width), abs(h-img.height)) <= 1, (w,h,img.size)
     print("Calc multi: 2 sheets, 5 pictures / 4 BLIPs, pixels, merge, 32767 UTF-16 units OK")
-calc([sample, *display, cross], "pdf")
+# Give each large workbook its own export timeout.
+calc([sample, cross], "pdf")
+for path in display:
+    calc([path], "pdf")
 text = subprocess.check_output(["pdftotext", READ / "synthetic.pdf", "-"], timeout=15).decode()
 assert "00123" in text and "12345678901234567890" in text
 for path in display:
@@ -372,11 +389,31 @@ for g, n in [("0",37),("0",38),("A",30),("A",31),("B",30),("1",38),("W",21),("X"
              ("b",38),("s",43),("J",37),("I",73),("Ш",23),("⊗",26),("↦",26),("Æ",21),
              ("œ",22),("l",74),("r",60),("f",56),("i",85),("Ψ",24),("Ω",24),("Ł",31)]:
     labels.append(((g*n+" ")*23+"N"+g*(n-5)+"-END", 232, 1))
+# Each of these 24-segment inputs prints on 12 lines. Include both
+# endpoints of every observed interval, especially the wide fallback fonts.
+before = len(labels)
+for chars, lo, hi in [
+        ("t",64,66), ("y",39,41), ("Z",29,31), ("R",29,30), ("w",28,30),
+        ("éáüñö_",37,38), ("ç",41,43), ("ß",32,34), ("Д",27,29), ("Ε",30,32),
+        ("α",29,31), ("βσ",33,35), ("θ",35,37), ("Ɱ",22,24), ("Խ",22,23),
+        ("ᐒ",22,22), ("⸎",18,20), ("!",75,77), (".:;",74,76)]:
+    for g in chars:
+        for n in range(lo,hi+1):
+            labels.append(((g*n+" ")*23+"N"+g*(n-5)+"-END", 232, 1))
+assert len(labels)-before == 71
+# Bold last-word changes must be visible on plain, illustrated and merged rows.
+head_start = len(labels)
+for g,n,sep in [("r",58," "), ("i",87,"-"), ("f",69,"/"), ("l",87," "), ("fill",19," ")]:
+    word = g*n
+    for runs,h,down in [(18,0,1), (18,96,1), (40,0,2)]:
+        last = (word*2)[:int(len(word)*1.45)] if h else word[:-5]
+        word_pairs.append(len(labels)+1)
+        labels.extend(((word+sep)*(runs-1)+letter+last+"-END", h, down) for letter in "NH")
 npics = sum(bool(h) for _,h,_ in labels)
 nrows = sum(down for _,_,down in labels)
-mixed = convert("panels", "".join(f"<table><tr><td rowspan='{down}'>"+label+
+mixed = convert("panels", "".join(f"<table><tr><{'th' if i >= head_start else 'td'} rowspan='{down}'>"+label+
                 (tag(panels[h]) if h else "")+"<td>NEXT"+"<tr><td>"*(down-1)+"</table>"
-                for label,h,down in labels), [len(labels),nrows,npics,2,0,0,0,0,0,0])
+                for i,(label,h,down) in enumerate(labels)), [len(labels),nrows,npics,2,0,0,0,0,0,0])
 payload = check_biff(mixed, len(labels), npics, 2)
 assert all(payload.count(panel) == 1 for panel in panels.values())
 calc([mixed], "xlsx")
@@ -412,6 +449,8 @@ with ZipFile(READ / "panels.xlsx") as z:
 for i in word_pairs:
     delta = ImageChops.difference(render(pdf,i,144), render(pdf,i+1,144))
     assert delta.getbbox() and delta.getbbox()[3]-delta.getbbox()[1] >= 12, (i,delta.getbbox())
+    if i > head_start:
+        assert sum(delta.convert("L").histogram()[1:]) >= 65, (i,delta.getbbox())
 print(f"Calc mixed: {npics} full 96x96 and 96x232 panels below text, {len(word_pairs)} visible N/H pairs including merged cells")
 
 # Mixed progressive/sequential streams with several subsampling factors,

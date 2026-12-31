@@ -23,8 +23,8 @@ func TestWideGlyphs(t *testing.T) {
 }
 
 func TestPrintTailWidths(t *testing.T) {
-	for _, r := range "ŴǄǇǊǱǢǼʤǶΜΨϢ⁘⁙⁓₪₨₼⋘⋙⨌ƜƢɯɰɱʣʥẀẂẄẆẈ℻⁗ԽախպლᐌᐒᐓᴂᴔⱮⱲⱳ⸎⸏Ⓜ" {
-		for _, n := range []int{30, 42, 45} {
+	for _, r := range "ŴǄǇǊǱǢǼʤǶΜΨϢ⁘⁙⁓₪₨₼⋘⋙⨌ƜƢɯɰɱʣʥẀẂẄẆẈ℻⁗ԽախպლᐌᐒᐓᴂᴔⱮⱲⱳ⸎⸏ⓂᐫᐮᑃᓊᓜᓨᔞᔡᘵᘻᙜᲓ" {
+		for _, n := range []int{30, 41, 42, 45} {
 			for _, role := range []string{"td", "th"} {
 				label := "FAKE-" + strings.Repeat(string(r), n) + "-END"
 				b := parsed(t, "<table><tr><"+role+">"+label+"<td>NEXT</table>")
@@ -34,7 +34,7 @@ func TestPrintTailWidths(t *testing.T) {
 				s := b.Sheets[0]
 				c := s.Rows[0][0]
 				if c.Text != label || s.Rows[0][1].Text != "NEXT" || s.widths[0] < 70 ||
-					(n >= 42 || strings.ContainsRune("⋘⋙⨌℻⸎⸏Ⓜ", r)) && (!c.wrap || s.heights[0] < 40) {
+					(n >= 41 || strings.ContainsRune("⋘⋙⨌℻⸎⸏Ⓜ", r)) && (!c.wrap || s.heights[0] < 40) {
 					t.Errorf("%s %c × %d: width %d height %d wrap %t", role, r, n, s.widths[0], s.heights[0], c.wrap)
 				}
 			}
@@ -132,6 +132,64 @@ func TestSegmentLayout(t *testing.T) {
 	}
 }
 
+func TestBoldSegmentHeight(t *testing.T) {
+	for _, tc := range []struct {
+		g   string
+		n   int
+		sep string
+	}{
+		{"r", 58, " "}, {"i", 87, "-"}, {"f", 69, "/"}, {"l", 87, " "}, {"fill", 19, " "},
+	} {
+		word := strings.Repeat(tc.g, tc.n)
+		// A pair fits one regular line. Each bold word needs its own line.
+		for _, runs := range []int{18, 40} {
+			down := 1
+			if runs == 40 {
+				down = 2
+			}
+			prefix := strings.Repeat(word+tc.sep, runs-1)
+			for _, mixed := range []bool{false, true} {
+				last := word[:len(word)-5]
+				if mixed {
+					last = (word + word)[:len(word)*145/100]
+				}
+				text := prefix + "N" + last + "-END"
+				c := Cell{Across: 1, Down: down, Text: text, pixels: textPixels(text)}
+				s := Sheet{Columns: 1, Header: true, Rows: make([][]Cell, down)}
+				if mixed {
+					c.images = []picture{{media: &media{w: 96, h: 96}}}
+					s.count = 1
+				}
+				if n := wrappedLines(&c, 582, false); n > runs/2+1 {
+					t.Errorf("regular %+v: %d lines for %d words", tc, n, runs)
+				}
+				s.Rows[0] = []Cell{c}
+				s.layout()
+				total := 0
+				for _, h := range s.heights {
+					total += h
+				}
+				if total < runs*20+6 || s.Rows[0][0].Text != text {
+					t.Errorf("bold %+v: %d words, heights %v", tc, runs, s.heights)
+				}
+				if mixed {
+					a := s.pictures[0].anchor
+					y := func(j int) float64 {
+						px := float64(s.heights[a[j]]*a[j+1]) / 256
+						for _, h := range s.heights[:a[j]] {
+							px += float64(h)
+						}
+						return px
+					}
+					if y(2) < float64(runs*20+9) || math.Abs(y(6)-y(2)-96) > 1 {
+						t.Errorf("%+v: %d words, image y %.2f..%.2f", tc, runs, y(2), y(6))
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestSpacedImageSize(t *testing.T) {
 	for _, tc := range []struct {
 		g string
@@ -147,6 +205,14 @@ func TestSpacedImageSize(t *testing.T) {
 		{"Ш", 23}, {"⊗", 26}, {"↦", 26}, {"⇄", 26}, {"↤", 26}, {"Æ", 20}, {"Æ", 21},
 		{"œ", 20}, {"œ", 21}, {"œ", 22}, {"l", 74}, {"r", 60}, {"f", 56}, {"q", 37},
 		{"v", 41}, {"z", 41}, {"i", 85}, {"Œ", 21}, {"Ψ", 24}, {"Ω", 24}, {"Ł", 31},
+		{"t", 66}, {"y", 41}, {"Z", 31}, {"R", 30}, {"w", 30}, {"é", 38}, {"á", 38}, {"ü", 38}, {"ñ", 38},
+		{"ö", 38}, {"ç", 43}, {"ß", 34}, {"Д", 29}, {"Ε", 32}, {"α", 31}, {"β", 35}, {"θ", 37}, {"σ", 35},
+		{"Ɱ", 24}, {"Խ", 23}, {"ᐒ", 22}, {"⸎", 18}, {"⸎", 19}, {"⸎", 20}, {"!", 77}, {".", 76},
+		{"_", 38}, {":", 76}, {";", 76},
+		// Wider columns for fallback fonts must not force a shorter image.
+		{"ᐫ", 20}, {"ᐮ", 19}, {"ᑃ", 21}, {"ᓊ", 21}, {"ᓜ", 20}, {"ᓨ", 20}, {"ᔞ", 19}, {"ᔡ", 19},
+		{"ᘵ", 21}, {"ᘻ", 19}, {"ᙜ", 23}, {"Დ", 23}, {"ᐌ", 26}, {"ᐁ", 32}, {"ᐓ", 21}, {"ᗼ", 22},
+		{"ᐼ", 26}, {"ᑘ", 24}, {"ᙧ", 23}, {"ᙢ", 23}, {"ᓍ", 20}, {"ᕾ", 20}, {"ᘈ", 24}, {"ᔹ", 26}, {"Თ", 22}, {"Ლ", 19},
 	} {
 		txt := strings.Repeat(strings.Repeat(tc.g, tc.n)+" ", 23) + "N" + strings.Repeat(tc.g, tc.n-5) + "-END"
 		c := Cell{Across: 1, Down: 1, Text: txt, pixels: textPixels(txt),
