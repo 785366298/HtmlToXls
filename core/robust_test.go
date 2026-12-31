@@ -70,6 +70,18 @@ func TestRejectAndProtect(t *testing.T) {
 	write(dst, "OLD")
 	missing := filepath.Join(dir, "missing.xls")
 	bad := malformed()
+	var pngData bytes.Buffer
+	if err := png.Encode(&pngData, image.NewRGBA(image.Rect(0, 0, 31, 17))); err != nil {
+		t.Fatal(err)
+	}
+	for _, img := range []string{tagged("png", pngData.Bytes()), "<img src='file:FAKE'>", "<img alt=FAKE>"} {
+		bad = append(bad,
+			"<table>"+img+"<tr><td>NEXT</table>",
+			"<table><tbody>"+img+"<tr><td>NEXT</table>",
+			"<table><tr><td>A</td>"+img+"<td>NEXT</table>",
+			"<table><caption><span>"+img+"</span></caption><tr><td>NEXT</table>",
+			tableOf("A<table><tr><div>"+img+"</div><td>NEXT</table>B"))
+	}
 	for i, s := range bad {
 		write(src, s)
 		if _, e := Convert(src, missing, false, nil); e == nil {
@@ -84,6 +96,9 @@ func TestRejectAndProtect(t *testing.T) {
 		b, e := os.ReadFile(dst)
 		if e != nil || string(b) != "OLD" {
 			t.Fatal("old output lost")
+		}
+		if b, e := os.ReadFile(src); e != nil || string(b) != s {
+			t.Fatalf("input changed for #%d", i)
 		}
 	}
 	t.Logf("%d malformed inputs rejected twice, no new file, existing target intact", len(bad))
@@ -121,6 +136,18 @@ func TestRejectAndProtect(t *testing.T) {
 	b, e := os.ReadFile(dst)
 	if e != nil || !bytes.HasPrefix(b, []byte{208, 207, 17, 224, 161, 177, 26, 225}) {
 		t.Fatal("old output lost")
+	}
+}
+
+func TestImageOwnership(t *testing.T) {
+	// Decorative images outside tables do not belong to a sheet. The
+	// nested table owns its own image, then the outer cell resumes.
+	b := parsed(t, "<img>"+tableOf("A<span><img alt=X></span>"+
+		"<table><tr><th><img src='file:FAKE' alt=Y></table><img alt=Z>B<td>NEXT")+"<img>")
+	if b.Report != (Report{Sheets: 2, Rows: 2, External: 1, Missing: 2}) ||
+		b.Sheets[0].Rows[0][0].Text != "A[图片: X][图片: Z]B" ||
+		b.Sheets[0].Rows[0][1].Text != "NEXT" || b.Sheets[1].Rows[0][0].Text != "[图片: Y]" {
+		t.Fatalf("unexpected cell ownership: %+v", b.Report)
 	}
 }
 
@@ -224,7 +251,10 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 	checkChunks := func(name string, data []byte, good bool) {
 		t.Helper()
 		raw := bytes.Join([][]byte{p[:33], data, p[33:]}, nil)
-		b := parsed(t, tableOf("A"+tagged("png", raw)+"B"))
+		b := parsed(t, tableOf("A"+tagged("png", raw)+"B<td>NEXT"))
+		if b.Sheets[0].Rows[0][1].Text != "NEXT" {
+			t.Errorf("%s: neighboring cell changed", name)
+		}
 		cell := b.Sheets[0].Rows[0][0]
 		if good {
 			if b.Report != (Report{Sheets: 1, Rows: 1, Embedded: 1, Media: 1}) || cell.Text != "AB" ||
@@ -251,13 +281,13 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 		be.PutUint32(profile[pos+8:], 20)
 	}
 	copy(profile[264:], "XYZ ")
-	icc := func(name string, n int, good bool) {
+	icc := func(name string, data []byte, good bool) {
 		t.Helper()
-		be.PutUint32(profile, uint32(n))
+		be.PutUint32(data, uint32(len(data)))
 		var compressed bytes.Buffer
 		compressed.WriteString("FAKE\x00\x00")
 		z := zlib.NewWriter(&compressed)
-		if _, err := z.Write(profile[:n]); err != nil {
+		if _, err := z.Write(data); err != nil {
 			t.Fatal(err)
 		}
 		if err := z.Close(); err != nil {
@@ -265,7 +295,7 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 		}
 		check(name, "iCCP", compressed.Bytes(), good)
 	}
-	icc("shared ICC values", len(profile), true)
+	icc("shared ICC values", profile, true)
 	for i, name := range []string{"rXYZ", "gXYZ", "bXYZ"} {
 		pos := 132 + i*12
 		copy(profile[pos:], name)
@@ -273,14 +303,14 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 			// The complete shared payload is still there. Each label's
 			// own declared size must include all three coordinates.
 			be.PutUint32(profile[pos+8:], size)
-			icc(fmt.Sprintf("%s size %d", name, size), len(profile), size == 20)
+			icc(fmt.Sprintf("%s size %d", name, size), profile, size == 20)
 		}
 	}
 	copy(profile[264:], "FAKE")
-	icc("wrong colorant payload type", len(profile), false)
+	icc("wrong colorant payload type", profile, false)
 	copy(profile[264:], "XYZ ")
 	for _, n := range []int{128, 132, 263, 264, 283} {
-		icc(fmt.Sprintf("ICC cut at %d", n), n, false)
+		icc(fmt.Sprintf("ICC cut at %d", n), profile[:n], false)
 	}
 	for _, bad := range []struct {
 		pos   int
@@ -290,8 +320,55 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 	} {
 		saved := be.Uint32(profile[bad.pos:])
 		be.PutUint32(profile[bad.pos:], bad.value)
-		icc(fmt.Sprintf("invalid ICC field at %d", bad.pos), len(profile), false)
+		icc(fmt.Sprintf("invalid ICC field at %d", bad.pos), profile, false)
 		be.PutUint32(profile[bad.pos:], saved)
+	}
+	// Three directory entries share a complete curve. A shortened
+	// declaration must not borrow bytes from the other two entries.
+	curve := make([]byte, 168+40)
+	copy(curve[36:], "acsp")
+	be.PutUint32(curve[128:], 3)
+	for i, name := range []string{"rTRC", "gTRC", "bTRC"} {
+		pos := 132 + 12*i
+		copy(curve[pos:], name)
+		be.PutUint32(curve[pos+4:], 168)
+	}
+	testCurve := func(kind string, param uint32, size int) {
+		copy(curve[168:], kind)
+		be.PutUint32(curve[176:], param)
+		for pos := 140; pos < 168; pos += 12 {
+			be.PutUint32(curve[pos:], uint32(size))
+		}
+		for pos := 140; pos < 168; pos += 12 {
+			for n := 8; n <= size; n += 2 {
+				be.PutUint32(curve[pos:], uint32(n))
+				icc(fmt.Sprintf("%s %s %d size %d", curve[pos-8:pos-4], kind, param, n),
+					curve[:168+size], n == size)
+			}
+		}
+	}
+	for fn, size := range []int{16, 24, 28, 32, 40} {
+		testCurve("para", uint32(fn)<<16, size)
+	}
+	for _, n := range []int{0, 1, 3, 4} {
+		testCurve("curv", uint32(n), 12+2*n)
+	}
+	curve[175] = 1
+	icc("curve reserved byte", curve[:188], false)
+	curve[175] = 0
+	copy(curve[132:], "kTRC")
+	icc("shared gray curve", curve[:188], true)
+	be.PutUint32(curve[140:], 18)
+	icc("short gray curve", curve[:188], false)
+	be.PutUint32(curve[140:], 20)
+	copy(curve[132:], "rTRC")
+	for _, bad := range []struct {
+		kind  string
+		param uint32
+	}{{"curv", 0xffffffff}, {"para", 5 << 16}, {"para", 1}, {"FAKE", 0}} {
+		copy(curve[168:], bad.kind)
+		be.PutUint32(curve[176:], bad.param)
+		icc(fmt.Sprintf("invalid curve %s %d", bad.kind, bad.param), curve[:188], false)
 	}
 	for _, order := range []binary.ByteOrder{le, be} {
 		// One TIFF directory entry. Up to four bytes live in the entry itself.
@@ -405,11 +482,36 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 			check("short offset", "eXIf", field(tag, 2, 4, []byte("+01\x00")), false)
 			check("offset type", "eXIf", child(short(tag, 1)), false)
 			check("offset outside Exif", "eXIf", short(tag, 1), true)
+			for _, value := range []string{"-03:30", "+00:00", "   :  ", "      "} {
+				check("offset "+value, "eXIf", field(tag, 2, 7, []byte(value+"\x00")), true)
+			}
+			for _, value := range []string{"+24:78", "+24:00", "-00:60", "+AB:CD", " 01:00", "+03-30", "+0\x00:00"} {
+				check("bad offset "+value, "eXIf", field(tag, 2, 7, []byte(value+"\x00")), false)
+			}
 		}
 		for tag := uint16(0x9290); tag <= 0x9292; tag++ {
 			check("subsecond", "eXIf", field(tag, 2, 4, []byte("123\x00")), true)
 			check("subsecond type", "eXIf", child(short(tag, 123)), false)
+			check("subsecond outside Exif", "eXIf", short(tag, 123), true)
+			for _, value := range []string{"0075", "   ", "123456789", "0", "13  "} {
+				check("subsecond "+value, "eXIf", field(tag, 2, uint32(len(value)+1), []byte(value+"\x00")), true)
+			}
+			for _, value := range []string{"", "ABC", "1234a", "1.2", "1 2", "1\x002"} {
+				check("bad subsecond "+value, "eXIf", field(tag, 2, uint32(len(value)+1), []byte(value+"\x00")), false)
+			}
 		}
+		// The two-entry child directory ends at byte 56. The shorter
+		// fraction can share the suffix, but cannot cross the first NUL.
+		fractions := func(data string, count uint32) []byte {
+			a := entry(0x9290, 2, 7, nil, 0)
+			b := entry(0x9291, 2, count, nil, 0)
+			order.PutUint32(a[18:], 56)
+			order.PutUint32(b[18:], 58)
+			return append(child(two(a, b)), data...)
+		}
+		check("shared subseconds", "eXIf", fractions("012345\x00", 5), true)
+		check("shared invalid subseconds", "eXIf", fractions("ab2345\x00", 5), false)
+		check("overlapping subseconds", "eXIf", fractions("012345\x006\x00", 7), false)
 		for _, tag := range []uint16{0x9214, 0xa214} {
 			for n := uint32(1); n <= 5; n++ {
 				good := n == 2 || tag == 0x9214 && (n == 3 || n == 4)
@@ -421,14 +523,29 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 		check("unique ID", "eXIf", field(0xa420, 2, 33, uid), true)
 		check("unique ID count", "eXIf", field(0xa420, 2, 5, uid[28:]), false)
 		check("unique ID type", "eXIf", child(short(0xa420, 1)), false)
+		for _, value := range []string{"af01FE90", "ZZZZZZZZ", "123G1234", "ab\x00d1234"} {
+			check("hex ID "+value, "eXIf", field(0xa420, 2, 33, []byte(strings.Repeat(value, 4)+"\x00")), value == "af01FE90")
+		}
 		check("user comment", "eXIf", field(0x9286, 7, 12, []byte("ASCII\x00\x00\x00FAKE")), true)
 		check("short comment", "eXIf", field(0x9286, 7, 7, zero[:7]), false)
 		check("comment type", "eXIf", field(0x9286, 2, 9, []byte("FAKE1234\x00")), false)
+		for _, code := range []string{"JIS\x00\x00\x00\x00\x00", "UNICODE\x00", string(zero)} {
+			check("comment code", "eXIf", field(0x9286, 7, 12, []byte(code+"FAKE")), true)
+		}
+		for _, code := range []string{"????????", "ASCII123", "UNICODE!"} {
+			check("bad comment code", "eXIf", field(0x9286, 7, 12, []byte(code+"FAKE")), false)
+		}
+		for _, tag := range []uint16{0x8828, 0x927c, 0xa20c, 0xa302, 0xa40b} {
+			check("opaque data", "eXIf", field(tag, 7, 8, zero), true)
+			check("opaque SHORT", "eXIf", child(short(tag, 1)), false)
+			check("opaque outside Exif", "eXIf", short(tag, 1), true)
+		}
+		check("private SHORT", "eXIf", child(short(0xcffe, 123)), true)
 		check("sensitivity", "eXIf", child(short(0x8827, 100)), true)
 		check("sensitivity list", "eXIf", field(0x8827, 3, 2, pair), true)
 		check("sensitivity type", "eXIf", child(ascii(0x8827)), false)
 		for _, tag := range []uint16{0x9102, 0x9201, 0x9202, 0x9203, 0x9204, 0x9205, 0x9206,
-			0xa20b, 0xa20e, 0xa20f, 0xa215, 0xa404} {
+			0xa20b, 0xa20e, 0xa20f, 0xa215, 0xa404, 0xa500} {
 			name := fmt.Sprintf("%v Exif 0x%04x", order, tag)
 			typ, opposite := uint16(5), uint16(10)
 			if tag == 0x9201 || tag == 0x9203 || tag == 0x9204 {

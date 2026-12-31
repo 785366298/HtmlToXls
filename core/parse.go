@@ -261,7 +261,10 @@ func (p *parser) handle(a tag, s string) (int, error) {
 	case "br":
 		p.emit(" ", true)
 	case "img":
-		if f.out != nil && f.out.cell != nil {
+		if t != nil {
+			if f.out == nil || f.out.cell == nil {
+				return 0, fmt.Errorf("表内的 img 必须位于单元格中")
+			}
 			fallback := p.book.image(t.Sheet, f.out.cell, a.attrs["src"], normalize(a.attrs["alt"]))
 			p.emit(fallback, true)
 		}

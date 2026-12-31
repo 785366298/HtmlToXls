@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/zlib"
 	"encoding/binary"
+	"encoding/hex"
 	"hash/crc32"
 	"io"
 	"math/big"
@@ -48,6 +49,47 @@ func exifDate(d []byte) bool {
 	}
 	_, err := time.Parse(layout, value)
 	return err == nil
+}
+
+// The directory reader checks the terminating NUL for every ASCII field.
+func exifOffsetOK(s string) bool {
+	if s == "   :  " || s == "      " {
+		return true
+	}
+	if len(s) != 6 || (s[0] != '+' && s[0] != '-') || s[3] != ':' {
+		return false
+	}
+	for _, i := range [...]int{1, 2, 4, 5} {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return s[1:3] <= "23" && s[4:] <= "59"
+}
+
+func exifSubsecondOK(d []byte) bool {
+	// Unused precision is padded with spaces, including all spaces
+	// when the fraction is unknown.
+	if len(d) == 0 {
+		return false
+	}
+	for _, b := range bytes.TrimRight(d, " ") {
+		if b < '0' || b > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func exifCommentOK(d []byte) bool {
+	if len(d) < 8 {
+		return false
+	}
+	switch string(d[:8]) {
+	case "ASCII\x00\x00\x00", "JIS\x00\x00\x00\x00\x00", "UNICODE\x00", "\x00\x00\x00\x00\x00\x00\x00\x00":
+		return true
+	}
+	return false
 }
 
 // The three unsigned RATIONALs may include fractional degrees or minutes.
@@ -108,18 +150,25 @@ func exifFieldOK(parent, tag uint16, typ, count int, value []byte, order binary.
 		switch tag {
 		case 0x8827: // PhotographicSensitivity can contain multiple SHORTs.
 			return typ == 3
+		case 0x8828, 0x927c, 0xa20c, 0xa302, 0xa40b:
+			// OECF, MakerNote, SpatialFrequencyResponse, CFAPattern and
+			// DeviceSettingDescription are variable-length UNDEFINED data.
+			return typ == 7
 		case 0x9010, 0x9011, 0x9012: // OffsetTime, Original, Digitized, including NUL.
-			return typ == 2 && count == 7
+			return typ == 2 && count == 7 && exifOffsetOK(string(value[:6]))
 		case 0x9214: // SubjectArea: point, circle or rectangle.
 			return typ == 3 && count >= 2 && count <= 4
 		case 0x9286: // UserComment starts with an eight-byte character code.
-			return typ == 7 && count >= 8
-		case 0x9290, 0x9291, 0x9292: // SubSecTime, Original, Digitized.
-			return typ == 2
+			return typ == 7 && exifCommentOK(value)
 		case 0xa214: // SubjectLocation: X and Y.
 			return typ == 3 && count == 2
 		case 0xa420: // ImageUniqueID, including NUL.
-			return typ == 2 && count == 33
+			if typ != 2 || count != 33 {
+				return false
+			}
+			var id [16]byte
+			_, err := hex.Decode(id[:], value[:32])
+			return err == nil
 		case 0x8830, 0xa217, 0xa401: // SensitivityType, SensingMethod, CustomRendered.
 			return typ == 3 && count == 1
 		case 0x8831, 0x8832, 0x8833, 0x8834, 0x8835: // ISO speed and recommended exposure.
@@ -143,10 +192,10 @@ func exifFieldOK(parent, tag uint16, typ, count int, value []byte, order binary.
 			}
 			return true
 		case 0x829a, 0x829d, 0x9102, 0x9202, 0x9205, 0x9206, 0x920a,
-			0xa20b, 0xa20e, 0xa20f, 0xa215, 0xa404:
+			0xa20b, 0xa20e, 0xa20f, 0xa215, 0xa404, 0xa500:
 			// ExposureTime, FNumber, CompressedBitsPerPixel, ApertureValue,
 			// MaxApertureValue, SubjectDistance, FocalLength, FlashEnergy,
-			// FocalPlaneX/YResolution, ExposureIndex and DigitalZoomRatio.
+			// FocalPlaneX/YResolution, ExposureIndex, DigitalZoomRatio and Gamma.
 			return rational()
 		case 0x9201, 0x9203, 0x9204:
 			// ShutterSpeedValue, BrightnessValue and ExposureBiasValue
@@ -243,8 +292,8 @@ func exifOK(d []byte) bool {
 	queue := []directory{{offset(4), 0}}
 	seen := map[int]bool{}
 	type region struct {
-		start, end       int
-		directory, ascii bool
+		start, end                  int
+		directory, ascii, subsecond bool
 	}
 	var regions []region
 	sizes := [...]int{0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8, 4}
@@ -277,6 +326,12 @@ func exifOK(d []byte) bool {
 				return false
 			}
 			size := count * sizes[typ]
+			// Check SubSecTime, Original and Digitized with their ASCII
+			// storage so shared fractions are scanned only once.
+			subsecond := parent == 0x8769 && tag >= 0x9290 && tag <= 0x9292
+			if subsecond && (typ != 2 || count < 2) {
+				return false
+			}
 			// TIFF stores short values inline, longer ones at a word boundary.
 			at := pos + 8
 			if size > 4 {
@@ -284,8 +339,8 @@ func exifOK(d []byte) bool {
 				if at < 8 || at%2 != 0 || at > len(d)-size {
 					return false
 				}
-				regions = append(regions, region{start: at, end: at + size, ascii: typ == 2})
-			} else if typ == 2 && !asciiBytes(d[at:at+size]) {
+				regions = append(regions, region{start: at, end: at + size, ascii: typ == 2, subsecond: subsecond})
+			} else if typ == 2 && (!asciiBytes(d[at:at+size]) || subsecond && !exifSubsecondOK(d[at:at+size-1])) {
 				return false
 			}
 			if typ == 2 && d[at+size-1] != 0 || !exifFieldOK(parent, tag, typ, count, d[at:at+size], order) {
@@ -345,7 +400,7 @@ func exifOK(d []byte) bool {
 	// Out-of-line values may share storage, but cannot cover any part of
 	// an IFD, including one discovered later through a subdirectory pointer.
 	sort.Slice(regions, func(i, j int) bool { return regions[i].start < regions[j].start })
-	dirEnd, valueEnd, asciiEnd := 0, 0, 0
+	dirEnd, valueEnd, asciiEnd, subsecondEnd := 0, 0, 0, 0
 	for _, r := range regions {
 		if r.start < dirEnd || r.directory && r.start < valueEnd {
 			return false
@@ -362,6 +417,18 @@ func exifOK(d []byte) bool {
 				}
 				asciiEnd = r.end
 			}
+			if r.subsecond {
+				// A valid fraction has no interior NUL. Overlapping
+				// fractions must be suffixes with the same terminator.
+				if r.start < subsecondEnd {
+					if r.end != subsecondEnd {
+						return false
+					}
+				} else if !exifSubsecondOK(d[r.start : r.end-1]) {
+					return false
+				}
+				subsecondEnd = r.end
+			}
 		}
 	}
 	return true
@@ -374,6 +441,24 @@ func asciiBytes(value []byte) bool {
 		}
 	}
 	return true
+}
+
+// Check the extent declared by this tag, even for a shared curve.
+func iccCurveOK(d []byte) bool {
+	if len(d) < 12 || be.Uint32(d[4:]) != 0 {
+		return false
+	}
+	switch string(d[:4]) {
+	case "curv":
+		// Count 0 denotes identity, count 1 a single gamma value.
+		return uint64(len(d)) == 12+2*uint64(be.Uint32(d[8:]))
+	case "para":
+		// Each function takes a fixed number of signed 16.16 parameters.
+		params := [...]int{1, 3, 4, 5, 7}
+		fn := int(be.Uint16(d[8:]))
+		return fn < len(params) && be.Uint16(d[10:]) == 0 && len(d) == 12+4*params[fn]
+	}
+	return false
 }
 
 // An ICC header is followed by the tag count and 12-byte directory
@@ -402,6 +487,10 @@ func iccDirectoryOK(d []byte) bool {
 		switch string(d[pos : pos+4]) {
 		case "rXYZ", "gXYZ", "bXYZ":
 			if !xyz || size != 20 {
+				return false
+			}
+		case "rTRC", "gTRC", "bTRC", "kTRC":
+			if !iccCurveOK(d[offset : offset+size]) {
 				return false
 			}
 		}

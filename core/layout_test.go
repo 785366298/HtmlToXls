@@ -604,6 +604,33 @@ func TestSlashPanelBoundaries(t *testing.T) {
 // Exercise both sides of the space-separated word boundary. Long rows
 // must reserve text space even when the full image no longer fits.
 func TestPanelWrapBoundaries(t *testing.T) {
+	check := func(glyph string, n int, head, full bool) {
+		t.Helper()
+		txt := strings.Repeat(strings.Repeat(glyph, n)+" ", 23) + "N" + strings.Repeat(glyph, n-5) + "-END"
+		c := Cell{Across: 1, Down: 1, Text: txt, pixels: textPixels(txt),
+			images: []picture{{media: &media{w: 96, h: 232}}}}
+		s := Sheet{Header: head, Columns: 1, Rows: [][]Cell{{c}}, count: 1}
+		s.layout()
+		a := s.pictures[0].anchor
+		top := float64(a[3]*s.heights[0]) / 256
+		h := float64((a[7]-a[3])*s.heights[0]) / 256
+		if (math.Abs(h-232) <= 1) != full || !full && top < 23*16 {
+			t.Errorf("%s × %d, header=%t: top %.2f, height %.2f", glyph, n, head, top, h)
+		}
+	}
+	// Calc fits space-separated pairs up to the indicated run length
+	// in a 582 px text area. Check both sides in both font weights.
+	for _, tc := range []struct {
+		glyph         string
+		regular, bold int
+	}{
+		{"∝", 30, 30}, {"≡", 37, 37}, {"∴", 34, 31}, {"µ", 37, 37},
+	} {
+		check(tc.glyph, tc.regular, false, true)
+		check(tc.glyph, tc.regular+1, false, false)
+		check(tc.glyph, tc.bold, true, true)
+		check(tc.glyph, tc.bold+1, true, false)
+	}
 	for _, tc := range []struct {
 		glyph string
 		n     int
@@ -626,16 +653,6 @@ func TestPanelWrapBoundaries(t *testing.T) {
 		{"ḿ", 27, false}, {"ᵯ", 27, false}, {"ᐫ", 21, false}, {"Დ", 24, false},
 		{"ᔞ", 20, false}, {"ᙱ", 14, false}, {"Ლ", 20, false},
 	} {
-		txt := strings.Repeat(strings.Repeat(tc.glyph, tc.n)+" ", 23) + "N" + strings.Repeat(tc.glyph, tc.n-5) + "-END"
-		c := Cell{Across: 1, Down: 1, Text: txt, pixels: textPixels(txt),
-			images: []picture{{media: &media{w: 96, h: 232}}}}
-		s := Sheet{Columns: 1, Rows: [][]Cell{{c}}, count: 1}
-		s.layout()
-		a := s.pictures[0].anchor
-		top := float64(a[3]*s.heights[0]) / 256
-		h := float64((a[7]-a[3])*s.heights[0]) / 256
-		if (math.Abs(h-232) <= 1) != tc.full || !tc.full && top < 23*16 {
-			t.Errorf("%+v: top %.2f, height %.2f", tc, top, h)
-		}
+		check(tc.glyph, tc.n, false, tc.full)
 	}
 }

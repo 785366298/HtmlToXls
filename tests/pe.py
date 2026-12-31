@@ -49,15 +49,15 @@ def check(data):
     fixed = root + ((6+len(wide("VS_VERSION_INFO"))+3) & ~3)
     assert u32(fixed) == 0xfeef04bd
     for p in (fixed+8, fixed+16):
-        assert (u16(p+2), u16(p), u16(p+6), u16(p+4)) == (2, 0, 13, 0)
+        assert (u16(p+2), u16(p), u16(p+6), u16(p+4)) == (2, 0, 14, 0)
     for field in ["FileVersion", "ProductVersion"]:
         idx = value.index(wide(field)) + len(wide(field))
-        assert value[(idx+3) & ~3:].startswith(wide("2.0.13.0"))
-    title = "HtmlToXls v2.0.13"
+        assert value[(idx+3) & ~3:].startswith(wide("2.0.14.0"))
+    title = "HtmlToXls v2.0.14"
     assert title.encode() in data[:base]  # Go window title outside the resources
     assert wide(title) in value
     manifest = ET.fromstring(resources[24, 1][1])
-    assert manifest.find("{*}assemblyIdentity").get("version") == "2.0.13.0"
+    assert manifest.find("{*}assemblyIdentity").get("version") == "2.0.14.0"
     assert manifest.find("{*}description").text == title
     assert manifest.find(".//{*}dpiAwareness").text == "PerMonitorV2"
     assert "Microsoft.Windows.Common-Controls" in resources[24, 1][1].decode()
@@ -81,4 +81,4 @@ for i in range(8):
     except AssertionError:
         continue
     raise AssertionError(f"version word {i} not validated")
-print("PE32+ AMD64 GUI, file/product 2.0.13.0, version mutations 8/8 rejected, icons, PerMonitorV2 OK")
+print("PE32+ AMD64 GUI, file/product 2.0.14.0, version mutations 8/8 rejected, icons, PerMonitorV2 OK")

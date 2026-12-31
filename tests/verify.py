@@ -473,6 +473,7 @@ for g, n, m, sep in [
         labels.extend((prefix+letter+g*m+"-END",h,down) for letter in "NH")
 assert len(labels)-fallback_start == 2*30
 previous_pairs = len(word_pairs)
+panel_cases = 0
 for bold in (False, True):
     if bold:
         head_start = len(labels)
@@ -484,6 +485,12 @@ for bold in (False, True):
                  ("ᣆ",21," "), ("Ꮊ",24," "),
                  ("æ",24,"/"), ("μ",38," "), ("æ",23,"/"), ("μ",37," "),
                  ("æ",24,"-"), ("μ",38,"-"), ("æ",24," "), ("μ",38,"/"), ("ⵋ",27," ")]
+    # These runs fit in 12 printed lines. Check their native anchors,
+    # Calc dimensions and PDF gaps along with the other full panels.
+    for g, lengths in [("∝",[30]), ("≡",[35,36]), ("∴",[31] if bold else [31,32]), ("µ",[32,33])]:
+        for n in lengths:
+            labels.append(((g*n+" ")*23+"N"+g*(n-5)+"-END", 232, 1))
+            panel_cases += 1
     # All twenty circled numbers, including the font change after ⑩.
     length = 25 if bold else 24
     for code in range(0x2460, 0x2474):
@@ -508,7 +515,8 @@ for bold in (False, True):
             word_pairs.append(len(labels)+1)
             labels.extend(((g*n+sep)*(runs-1)+letter+last+"-END",h,down) for letter in "NH")
 assert len(word_pairs)-previous_pairs == (39+42-6) + 40 + 9*9
-assert len(labels)-fallback_start == 2*(30+39+42-6+40+9*9)
+assert panel_cases == 13
+assert len(labels)-fallback_start == 2*(30+39+42-6+40+9*9)+panel_cases
 
 # Bold last-word changes must be visible on plain, illustrated and merged rows.
 for g,n,sep in [("r",58," "), ("i",87,"-"), ("f",69,"/"), ("l",87," "), ("fill",19," ")]:
@@ -561,6 +569,18 @@ with ZipFile(READ / "panels.xlsx") as z:
         red, _, blue = render(pdf,i,96).split()
         mask = ImageChops.subtract(red,blue).point(lambda v: 255 if v>40 else 0)
         x1,y1,x2,y2 = mask.getbbox()
+        if target == 232 and i > head_start:
+            # Fit-to-width scales the whole page for the wider bold NEXT.
+            # Measure it from the solid header and its one-pixel grid line,
+            # independently of the picture. XLS and XLSX use unscaled sizes.
+            header = ImageChops.subtract(blue,red).point(lambda v: 255 if v>90 else 0)
+            _, top, _, end = header.getbbox()
+            row_px = float(sheet.find(".//{*}row").get("ht"))*96/72
+            scale = (end-top+1)/row_px
+            assert 0.97 <= scale <= 1.01 and y1 > bottom and y2 < end, (i,scale,bottom,y1,y2)
+            assert max(abs(x2-x1-96*scale), abs(y2-y1-target*scale)) <= 1, (i,scale,mask.getbbox())
+            assert mask.histogram()[255] == (x2-x1)*(y2-y1), i
+            continue
         assert y1>bottom and abs(x2-x1-96)<=1 and abs(y2-y1-target)<=2, (i,bottom,mask.getbbox())
         if label in square_controls:
             assert (x2-x1,y2-y1)==(96,96) and mask.histogram()[255]==96*96, (i,mask.getbbox())

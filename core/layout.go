@@ -172,6 +172,14 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		return weight(837, 901), 0
 	case '∇':
 		return weight(889, 930), 0
+	// At 582 px, space-separated pairs fit up to 61, 74 and 68
+	// symbols respectively. Bold ∴ fits 62.
+	case '∝':
+		return 938, 0
+	case '≡':
+		return 771, 0
+	case '∴':
+		return weight(849, 920), 0
 	case '№':
 		return weight(1430, 1486), 0
 	case 'i', 'j', 'l':
@@ -242,6 +250,8 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		return weight(772, 820), 0
 	case 'β':
 		return weight(760, 815), 0
+	case 'µ': // Micro sign (U+00B5) has its own bold face.
+		return 762, 0
 	case 'μ':
 		return weight(768, 815), 0
 	case 'ω':
