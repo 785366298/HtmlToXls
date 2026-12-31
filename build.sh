@@ -12,7 +12,7 @@ unset PYTHONOPTIMIZE
 for tool in go python3 gcc libreoffice pdftotext pdftoppm objdump sha256sum; do
     command -v "$tool" >/dev/null || { echo "缺少 $tool" >&2; exit 1; }
 done
-release=v2.0.9
+release=v2.0.10
 for doc in README.md TASK.md; do
     [[ -f "$doc" ]] || continue
     grep -Fq "# HtmlToXls $release" "$doc" && grep -Fq "${release#v}.0" "$doc" || {

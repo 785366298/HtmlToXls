@@ -327,6 +327,34 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 			return append(d, bytes.Join(values, nil)...)
 		}
 		zero := make([]byte, 8)
+		for _, tag := range []uint16{0x9201, 0x9202, 0x9203, 0x9204, 0x9205, 0x9206, 0xa404} {
+			name := fmt.Sprintf("%v Exif 0x%04x", order, tag)
+			typ, opposite := uint16(5), uint16(10)
+			if tag == 0x9201 || tag == 0x9203 || tag == 0x9204 {
+				typ, opposite = opposite, typ
+			}
+			value := func(kind uint16, den uint32, n int) []byte {
+				pair := make([]byte, 8)
+				order.PutUint32(pair, 0xfffffffe) // -2 for SRATIONAL
+				order.PutUint32(pair[4:], den)
+				field := entry(tag, kind, uint32(n), nil, 0)
+				order.PutUint32(field[18:], 44)
+				return child(append(field, bytes.Repeat(pair, n)...))
+			}
+			check(name, "eXIf", value(typ, 1, 1), true)
+			check(name+" SHORT", "eXIf", child(short(tag, 2)), false)
+			check(name+" wrong signedness", "eXIf", value(opposite, 1, 1), false)
+			check(name+" denominator", "eXIf", value(typ, 0, 1), false)
+			check(name+" count", "eXIf", value(typ, 1, 2), false)
+			check(name+" outside Exif", "eXIf", ascii(tag), true)
+		}
+		for _, tag := range []uint16{0xa402, 0xa403, 0xa406} {
+			name := fmt.Sprintf("%v Exif 0x%04x", order, tag)
+			check(name, "eXIf", child(short(tag, 1)), true)
+			check(name+" type", "eXIf", child(ascii(tag)), false)
+			check(name+" count", "eXIf", child(entry(tag, 3, 2, pair, 0)), false)
+			check(name+" outside Exif", "eXIf", ascii(tag), true)
+		}
 		check("focal length", "eXIf", child(rational(0x920a, res)), true)
 		check("focal length type", "eXIf", child(ascii(0x920a)), false)
 		check("focal length count", "eXIf", child(rational(0x920a, res, res)), false)

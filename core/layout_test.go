@@ -524,3 +524,57 @@ func TestCalcTallRowRounding(t *testing.T) {
 		}
 	}
 }
+
+// The last run may share a line with its predecessor. Slashes and
+// hyphens have different break boundaries in the same fallback font.
+func TestFallbackBreaks(t *testing.T) {
+	for _, tc := range []struct {
+		glyph, sep string
+		n          int
+		head       bool
+		lines      int
+	}{
+		{"ᐮ", "/", 19, false, 17}, {"ᐮ", "/", 18, false, 9},
+		{"ᐮ", "-", 19, false, 10}, {"ᐮ", " ", 19, false, 10},
+		{"ᐮ", "/", 16, true, 10}, {"ᣀ", "-", 22, true, 18},
+		{"ᣆ", " ", 21, false, 18}, {"ᣆ", " ", 21, true, 18},
+		{"Ꮊ", " ", 24, false, 18}, {"Ꮊ", " ", 24, true, 18},
+	} {
+		word := strings.Repeat(tc.glyph, tc.n)
+		text := strings.Repeat(word+tc.sep, 17) + "N" + word + "-END"
+		c := Cell{Text: text, pixels: textPixels(text)}
+		if got := wrappedLines(&c, 582, tc.head); got != tc.lines {
+			t.Errorf("%+v: got %d lines", tc, got)
+		}
+	}
+}
+
+// Exercise both sides of the space-separated word boundary. Long rows
+// must reserve text space even when the full image no longer fits.
+func TestPanelWrapBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		glyph string
+		n     int
+		full  bool
+	}{
+		{"#", 38, true}, {"#", 39, true}, {"#", 40, false},
+		{"Å", 32, true}, {"Å", 33, false}, {"æ", 24, true}, {"æ", 25, false},
+		{"Я", 30, true}, {"Я", 31, false}, {"—", 22, true}, {"…", 22, false},
+		{"r", 65, true}, {"i", 98, true}, {"β", 38, true}, {"θ", 39, true},
+		{"ᐮ", 19, true}, {"ᐮ", 20, false}, {"ᣆ", 20, true}, {"ᣆ", 21, false},
+		{"ḿ", 27, false}, {"ᵯ", 27, false}, {"ᐫ", 21, false}, {"Დ", 24, false},
+		{"ᔞ", 20, false}, {"ᙱ", 14, false}, {"Ლ", 20, false},
+	} {
+		txt := strings.Repeat(strings.Repeat(tc.glyph, tc.n)+" ", 23) + "N" + strings.Repeat(tc.glyph, tc.n-5) + "-END"
+		c := Cell{Across: 1, Down: 1, Text: txt, pixels: textPixels(txt),
+			images: []picture{{media: &media{w: 96, h: 232}}}}
+		s := Sheet{Columns: 1, Rows: [][]Cell{{c}}, count: 1}
+		s.layout()
+		a := s.pictures[0].anchor
+		top := float64(a[3]*s.heights[0]) / 256
+		h := float64((a[7]-a[3])*s.heights[0]) / 256
+		if (math.Abs(h-232) <= 1) != tc.full || !tc.full && top < 23*16 {
+			t.Errorf("%+v: top %.2f, height %.2f", tc, top, h)
+		}
+	}
+}

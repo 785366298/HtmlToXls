@@ -254,6 +254,8 @@ visible.extend("FAKE-"+g*(45 if g in "Ψ₪" else 30)+"-EHD" for g in extra)
 extended = ["FAKE-"+g*(30 if g in "℻⁗" else 42) for g in "ƜƢɯɰɱʣʥẀẂẄẆẈ℻⁗Ŵ"]
 extended.extend("FAKE-"+g*(30 if g in "⸎⸏Ⓜ" else 42) for g in "ԽախպლᐌᐒᐓᴂᴔⱮⱲⱳ⸎⸏Ⓜ")
 extended.extend("FAKE-"+g*41 for g in "ᐫᐮᑃᓊᓜᓨᔞᔡᘵᘻᙜᲓḿṂᵯ")
+# Compare the complete 32-glyph set, including partially clipped tails.
+extended.extend("FAKE-"+g*42 for g in "ᢻᢼᣀᣂᣆᣋᣌᣍᣏᣐႠႣႧႫႭႰႳႴᎤᎲᎺᏊᏪᏬ֍֎ᐫᐮᲓᵯ中A")
 texts.extend(prefix+"-END" for prefix in extended)
 visible.extend(prefix+"-EHD" for prefix in extended)
 texts.extend(visible)
@@ -308,10 +310,12 @@ with ZipFile(READ / "multi.xlsx") as z:
         assert img.size == expected.size and img.convert("RGB").tobytes() == expected.convert("RGB").tobytes()
         assert max(abs(w-img.width), abs(h-img.height)) <= 1, (w,h,img.size)
     print("Calc multi: 2 sheets, 5 pictures / 4 BLIPs, pixels, merge, 32767 UTF-16 units OK")
-# Give each large workbook its own export timeout.
+# The display and panel sets each have nearly 500 sheets. Keep a
+# separate, bounded allowance for each of these large Calc exports.
+large_timeout = 240
 calc([sample, cross], "pdf")
 for path in display:
-    calc([path], "pdf")
+    calc([path], "pdf", timeout=large_timeout)
 text = subprocess.check_output(["pdftotext", READ / "synthetic.pdf", "-"], timeout=15).decode()
 assert "00123" in text and "12345678901234567890" in text
 for path in display:
@@ -401,8 +405,40 @@ for chars, lo, hi in [
         for n in range(lo,hi+1):
             labels.append(((g*n+" ")*23+"N"+g*(n-5)+"-END", 232, 1))
 assert len(labels)-before == 71
+# The 80 twelve-line and 14 thirteen-line cases all have enough room
+# for the original panel. The long controls are in TestPanelWrapBoundaries.
+before = len(labels)
+for chars, lo, hi in [
+        ("r",65,65), ("ij",98,98), ("É",29,29), ("β",38,38), ("θ",39,39),
+        ("Д",32,32), ("⸎",21,21), ("Å",31,32), ("æ",23,24), ("î",69,71),
+        ("í",73,75), ("šćλγ",41,43), ("Ż",33,35), ("ąа£¥?#$",37,39),
+        ("Ο",26,28), ("Π",28,30), ("Δ",30,32), ("μ",35,37), ("Я",29,30),
+        ("БЗ",31,33), ("+=~",37,37), ("*",53,55), ("()",62,64), ("…",20,21),
+        ("—",20,22), ("≠",32,34)]:
+    for g in chars:
+        for n in range(lo,hi+1):
+            labels.append(((g*n+" ")*23+"N"+g*(n-5)+"-END", 232, 1))
+assert len(labels)-before == 94
+
+# Compare the last letter change at the same font, weight and break
+# boundary on a plain row, above a picture, and across two rows.
+fallback_start = len(labels)
+for bold in (False, True):
+    if bold:
+        head_start = len(labels)
+        cases = [("ᐮ",16,"/"), ("ᣆ",21," "), ("Ꮊ",24," "), ("ᣀ",22,"-"),
+                 ("r",57," "), ("f",68,"/"), ("i",86,"-")]
+    else:
+        cases = [("ᐮ",19,"/"), ("ᐮ",19,"-"), ("ᐮ",19," "), ("ᐮ",18,"/"),
+                 ("ᣆ",21," "), ("Ꮊ",24," ")]
+    for g,n,sep in cases:
+        for runs,h,down in [(18,0,1), (18,96,1), (40,0,2)]:
+            last = g*(n*3//2 if h and bold else n)
+            word_pairs.append(len(labels)+1)
+            labels.extend(((g*n+sep)*(runs-1)+letter+last+"-END",h,down) for letter in "NH")
+assert len(labels)-fallback_start == 2*39
+
 # Bold last-word changes must be visible on plain, illustrated and merged rows.
-head_start = len(labels)
 for g,n,sep in [("r",58," "), ("i",87,"-"), ("f",69,"/"), ("l",87," "), ("fill",19," ")]:
     word = g*n
     for runs,h,down in [(18,0,1), (18,96,1), (40,0,2)]:
@@ -416,8 +452,23 @@ mixed = convert("panels", "".join(f"<table><tr><{'th' if i >= head_start else 't
                 for i,(label,h,down) in enumerate(labels)), [len(labels),nrows,npics,2,0,0,0,0,0,0])
 payload = check_biff(mixed, len(labels), npics, 2)
 assert all(payload.count(panel) == 1 for panel in panels.values())
-calc([mixed], "xlsx")
-calc([mixed], "pdf")
+# Check ClientAnchor independently of Calc's rounded drawing extents.
+sheet_no = -1
+for t, val in records(mixed):
+    if t == 0x809 and val[2] == 16:
+        sheet_no += 1
+    elif t == 0x7d and struct.unpack_from("<H", val)[0] == 0:
+        col = (111 * (struct.unpack_from("<H", val, 4)[0] // 256)-1)/15
+    elif t == 0x208:
+        row = struct.unpack_from("<H", val, 6)[0]/15
+    elif t == 0xec and labels[sheet_no][1] == 232:
+        offset = val.index(bytes.fromhex("000010f012000000"))+10
+        c1,dx1,r1,dy1,c2,dx2,r2,dy2 = struct.unpack_from("<8H", val, offset)
+        assert c1 == r1 == c2 == r2 == 0
+        w, h = (dx2-dx1)*col/1024, (dy2-dy1)*row/256
+        assert max(abs(w-96),abs(h-232)) <= 1, (sheet_no+1,w,h)
+calc([mixed], "xlsx", timeout=large_timeout)
+calc([mixed], "pdf", timeout=large_timeout)
 pdf = READ / "panels.pdf"
 pages = pdf_pages(pdf)
 assert len(pages) == len(labels)
@@ -449,7 +500,7 @@ with ZipFile(READ / "panels.xlsx") as z:
 for i in word_pairs:
     delta = ImageChops.difference(render(pdf,i,144), render(pdf,i+1,144))
     assert delta.getbbox() and delta.getbbox()[3]-delta.getbbox()[1] >= 12, (i,delta.getbbox())
-    if i > head_start:
+    if i > fallback_start:
         assert sum(delta.convert("L").histogram()[1:]) >= 65, (i,delta.getbbox())
 print(f"Calc mixed: {npics} full 96x96 and 96x232 panels below text, {len(word_pairs)} visible N/H pairs including merged cells")
 

@@ -26,15 +26,24 @@ func textPixels(s string) int {
 // The fallback fonts have large differences even between adjacent
 // syllabics. Keep column padding out of the per-word advances.
 func fallbackWidths(r rune) (int, int) {
+	var m struct{ regular, bold uint16 }
 	switch {
+	case r >= 0x10a0 && r < 0x10a0+rune(len(asomtavruli)):
+		m = asomtavruli[r-0x10a0]
+	case r >= 0x13a0 && r < 0x13a0+rune(len(cherokee)):
+		m = cherokee[r-0x13a0]
 	case r >= 0x1400 && r < 0x1400+rune(len(syllabics)):
-		m := syllabics[r-0x1400]
-		return int(m.regular), int(m.bold)
+		m = syllabics[r-0x1400]
+	case r >= 0x18b0 && r < 0x18b0+rune(len(syllabicsExtended)):
+		m = syllabicsExtended[r-0x18b0]
 	case r >= 0x1c90 && r < 0x1c90+rune(len(mtavruli)):
-		m := mtavruli[r-0x1c90]
-		return int(m.regular), int(m.bold)
+		m = mtavruli[r-0x1c90]
+	case r >= 0x2c00 && r < 0x2c00+rune(len(glagolitic)):
+		m = glagolitic[r-0x2c00]
+	case r >= 0x2d00 && r < 0x2d00+rune(len(nuskhuri)):
+		m = nuskhuri[r-0x2d00]
 	}
-	return 0, 0
+	return int(m.regular), int(m.bold)
 }
 
 func glyphPixels(r rune) int {
@@ -49,16 +58,17 @@ func glyphPixels(r rune) int {
 		return 21
 	case r >= 0x20a0 && r <= 0x20cf || r >= 'Ẁ' && r <= 'ẉ' ||
 		strings.ContainsRune("ŴŵǢǣǼǽǶƜƢɯɰɱʣʤʥ⁓⁗⁘⁙", r) ||
-		unicode.IsUpper(r) && (unicode.Is(unicode.Greek, r) || unicode.Is(unicode.Coptic, r)):
+		(unicode.IsUpper(r) || unicode.IsTitle(r)) && (unicode.Is(unicode.Greek, r) || unicode.Is(unicode.Coptic, r)):
 		return 16
 	case r == '\u2e3a': // two-em dash
 		return 30
 	case r == '\u2e3b': // three-em dash
 		return 45
-	case r >= 0x2e0e && r <= 0x2e11 || strings.ContainsRune("⸦⸧⹃Ⓜ", r):
+	case r >= 0x2e0e && r <= 0x2e11 || strings.ContainsRune("⸦⸧⸪⸬⹃Ⓜ", r):
 		// Wide editorial marks and circled M in the fallback font.
 		return 18
-	case r >= 'Ḿ' && r <= 'ṃ' || strings.ContainsRune("ԹԽԾՊՓՠախպտփֆևდთლრფჶᴂᴔᵫᵯᵺⱮⱲⱳ", r):
+	case r >= 'Ḿ' && r <= 'ṃ' || r >= 'Ớ' && r <= 'ự' && unicode.IsUpper(r) ||
+		strings.ContainsRune("֍֎ԹԽԾՊՓՠախպտփֆևდთლრფჶᴂᴔᵫᵯᵺⱮⱲⱳ", r):
 		// Wide Armenian, Georgian and Latin forms.
 		return 16
 	case r == '‱' || r == '⁂' || r >= 0x2047 && r <= 0x2049 ||
@@ -116,46 +126,60 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		return weight(regular, bold), 0
 	}
 	switch r {
-	case 'a', 'e', '_', '€', 'à', 'á', 'â', 'ã', 'ä', 'å', 'è', 'é', 'ê', 'ë':
+	case 'a', 'e', '_', '#', '$', '£', '¥', '€', 'ą', 'а', 'à', 'á', 'â', 'ã', 'ä', 'å', 'è', 'é', 'ê', 'ë':
 		return weight(738, 742), 0
-	case 'b', 'd', 'g', 'h', 'n', 'o', 'p', 'q', 'u', 'L', 'Ł', 'ñ', 'ò', 'ó', 'ô', 'õ', 'ö', 'ù', 'ú', 'û', 'ü':
+	case 'b', 'd', 'g', 'h', 'n', 'o', 'p', 'q', 'u', 'L', 'Ł', '?', 'ñ', 'ò', 'ó', 'ô', 'õ', 'ö', 'ù', 'ú', 'û', 'ü':
 		return weight(738, 815), 0
-	case 'c', 'J', 'k', 's', 'v', 'x', 'y', 'ç', 'ý', 'ÿ':
+	case 'c', 'J', 'k', 's', 'v', 'x', 'y', 'š', 'ć', 'λ', 'γ', 'ç', 'ý', 'ÿ':
 		return weight(665, 742), 0
 	case 'z':
 		return 665, 0
 	case 'f', 't', '!', ':', ';':
 		return weight(370, 445), 0
-	case 'I', '.', ',':
+	case 'I', '.', ',', 'î', 'í', 'ì', 'ï':
 		return 370, 0
 	case 'r':
-		return weight(445, 520), 0
+		return weight(444, 520), 0
+	case '(', ')':
+		return 444, 0
+	case '*':
+		return 520, 0
+	case '+', '=', '~':
+		return 778, 0
+	case '≠':
+		return 732, 0
 	case 'i', 'j', 'l':
-		return weight(295, 370), 0
-	case 'A', 'B', 'K':
+		return weight(294, 370), 0
+	case 'A', 'B', 'K', 'Å', 'Á', 'À', 'Â', 'Ã', 'Ä', 'Δ':
 		return weight(900, 963), 0
-	case 'E', 'P', 'S', 'V', 'X', 'Y', 'Ε':
+	case 'E', 'P', 'S', 'V', 'X', 'Y', 'Ε', 'É', 'È', 'Ê', 'Ë':
 		return 900, 0
-	case 'C', 'D', 'H', 'N', 'R', 'U':
+	case 'C', 'D', 'H', 'N', 'R', 'U', 'Π', 'Я':
 		return 960, 0
 	case 'w':
 		return weight(960, 1040), 0
-	case 'G', 'O', 'Q', 'Ø':
+	case 'G', 'O', 'Q', 'Ø', 'Ο', 'Ö':
 		return 1030, 0
-	case 'F', 'T', 'Z', 'ß':
+	case 'F', 'T', 'Z', 'ß', 'Ż', 'ø':
 		return 815, 0
 	case 'M':
 		return 1100, 0
 	case 'm', 'ḿ', 'ṁ', 'ṃ', 'ᵯ':
 		return weight(1100, 1190), 0
+	case 'æ':
+		return 1186, 0
 	case 'Д':
-		return weight(905, 950), 0
+		return weight(900, 950), 0
+	case 'Б':
+		return weight(875, 960), 0
+	case 'З':
+		return weight(806, 836), 0
 	case 'α':
 		return weight(772, 820), 0
-	case 'β':
-		return weight(768, 815), 0
+	case 'β', 'μ':
+		return weight(760, 815), 0
 	case 'θ':
-		return weight(742, 725), 0
+		return weight(738, 725), 0
 	case 'σ':
 		return weight(825, 915), 0
 	case 'Ɱ':
@@ -163,7 +187,7 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 	case 'Խ':
 		return weight(1230, 1290), 0
 	case '⸎':
-		return 1390, 0
+		return weight(1375, 1390), 0
 	}
 	switch {
 	case r >= '0' && r <= '9':
@@ -172,7 +196,7 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		advance = 1250
 	case strings.ContainsRune("ɯɰɱ", r):
 		advance = 1100
-	case r == 'Æ' || r == 'Œ':
+	case r == 'Æ' || r == 'Œ' || r == '…' || r == '—':
 		advance = 1325
 	case r == 'Ψ':
 		advance = 1110
@@ -226,7 +250,7 @@ func segmentWidth(s string, width int, head bool) int {
 // A space disappears at a line break. A hyphen or slash stays on the
 // preceding line. Pack whole segments, splitting only overlong runs.
 func wrappedLines(c *Cell, width int, head bool) int {
-	if len(c.images) == 0 && !strings.ContainsAny(c.Text, " -/‐–") {
+	if len(c.images) == 0 && !strings.ContainsAny(c.Text, " -/‐–—") {
 		return (c.pixels + width - 1) / width
 	}
 	width *= lineScale
@@ -235,13 +259,13 @@ func wrappedLines(c *Cell, width int, head bool) int {
 	if head {
 		space = 5 * lineScale
 	}
-	place := func(segment string, gap int) {
+	place := func(segment string, gap, reserve int) {
 		w := segmentWidth(segment, width, head)
 		// A long continuous run may share its first line with a prefix
 		// ending in punctuation. Once a line has wrapped, keep the last
 		// fragment of each run instead of streaming the next one into it.
 		prefix := lines == 1 && gap == 0 && w > width
-		if used > 0 && used+gap+w > width && !prefix {
+		if used > 0 && used+gap+w+reserve > width && !prefix {
 			lines++
 			used = 0
 		}
@@ -262,17 +286,30 @@ func wrappedLines(c *Cell, width int, head bool) int {
 			// without carrying a fraction of one onto the next line.
 			han := unicode.Is(unicode.Han, r)
 			if han && start < i {
-				place(word[start:i], gap)
+				place(word[start:i], gap, 0)
 				start, gap = i, 0
 			}
-			if han || r == '-' || r == '/' || r == '‐' || r == '–' {
+			if han || r == '-' || r == '/' || r == '‐' || r == '–' || r == '—' {
 				end := i + utf8.RuneLen(r)
-				place(word[start:end], gap)
+				// Calc can break earlier at a slash before a fallback
+				// glyph. Test the remaining room using one glyph in
+				// place of the slash, without charging this margin
+				// repeatedly to the width already used.
+				reserve := 0
+				if r == '/' && end < len(word) {
+					next, _ := utf8.DecodeRuneInString(word[end:])
+					if regular, _ := fallbackWidths(next); regular > 0 {
+						advance, _ := segmentAdvance(next, head)
+						slash, _ := segmentAdvance(r, head)
+						reserve = max(0, advance-slash)
+					}
+				}
+				place(word[start:end], gap, reserve)
 				start, gap = end, 0
 			}
 		}
 		if start < len(word) {
-			place(word[start:], gap)
+			place(word[start:], gap, 0)
 		}
 	}
 	return max(2, lines)
