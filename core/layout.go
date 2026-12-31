@@ -38,6 +38,12 @@ func glyphPixels(r rune) int {
 		return 30
 	case r == '\u2e3b': // three-em dash
 		return 45
+	case r >= 0x2e0e && r <= 0x2e11 || strings.ContainsRune("⸦⸧⹃Ⓜ", r):
+		// Wide editorial marks and circled M in the fallback font.
+		return 18
+	case r >= 0x140c && r <= 0x141a || strings.ContainsRune("ԹԽԾՊՓՠախպտփֆևდთლრფჶᴂᴔⱮⱲⱳ", r):
+		// Syllabics and wide Armenian, Georgian and Latin forms.
+		return 16
 	case r == '‱' || r == '⁂' || r >= 0x2047 && r <= 0x2049 ||
 		r >= 0x2150 && r <= 0x218f || r >= 0x27f5 && r <= 0x27ff ||
 		r >= 0x0460 && unicode.Is(unicode.Cyrillic, r) && unicode.IsUpper(r):
@@ -83,8 +89,16 @@ func segmentWidth(s string, width int, head bool) int {
 	advance, flowAdjustment := 0, 0
 	for _, r := range s {
 		switch {
-		case r >= '0' && r <= '9' || r == 'a':
+		case r >= '0' && r <= '9' || strings.ContainsRune("abdeghnopquLŁ€", r):
 			advance += 738
+		case strings.ContainsRune("cJksvxz", r):
+			advance += 665
+		case r == 'f' || r == 'I':
+			advance += 370
+		case r == 'r':
+			advance += 445
+		case r == 'i' || r == 'j' || r == 'l':
+			advance += 295
 		case strings.ContainsRune("ABEKPSVXY", r):
 			advance += 900
 		case strings.ContainsRune("CDHNU", r):
@@ -93,19 +107,29 @@ func segmentWidth(s string, width int, head bool) int {
 			advance += 1030
 		case r == 'F' || r == 'T':
 			advance += 815
-		case r == 'W' || r == 'Ŵ' || r >= 'Ẁ' && r <= 'Ẉ' && unicode.IsUpper(r):
+		case r == 'W' || r == 'Ŵ' || r == 'œ' || r >= 'Ẁ' && r <= 'Ẉ' && unicode.IsUpper(r):
 			advance += 1250
 		case strings.ContainsRune("Mmɯɰɱ", r):
 			advance += 1100
-		case r == 'x':
-			advance += 665
+		case r == 'Æ' || r == 'Œ':
+			advance += 1325
+		case r == 'Ψ':
+			advance += 1110
+		case r == 'Ω':
+			advance += 995
 		case r == 'Ж':
 			advance += 1250
+		case r == 'Ш':
+			advance += 1220
+			flowAdjustment += 80
 		case r == 'Ю':
 			advance += 1340
-		case r >= 0x2208 && r <= 0x220d || r >= 0x2295 && r <= 0x229f || strings.ContainsRune("↤↦⇄⇆⇌", r):
+		case r >= 0x2208 && r <= 0x220d:
 			advance += 1150
 			flowAdjustment += 50
+		case r >= 0x2295 && r <= 0x229f || strings.ContainsRune("↤↦⇄⇆⇌", r):
+			advance += 1110
+			flowAdjustment += 90
 		case r == '↑' || r == '↓':
 			advance += 665
 			flowAdjustment += 185
@@ -117,9 +141,9 @@ func segmentWidth(s string, width int, head bool) int {
 			flowAdjustment -= 25
 		case r >= 'А' && r <= 'Я':
 			advance += 1300
-		case unicode.Is(unicode.Han, r):
+		case unicode.Is(unicode.Han, r) || r == '‐':
+			// U+2010 can occupy a full ideograph in a CJK run.
 			advance += 1330
-			flowAdjustment += 170
 		default:
 			advance += glyphPixels(r) * lineScale
 		}
@@ -171,7 +195,14 @@ func wrappedLines(c *Cell, width int, head bool) int {
 	for word := range strings.SplitSeq(c.Text, " ") {
 		start, gap := 0, space
 		for i, r := range word {
-			if r == '-' || r == '/' || r == '‐' || r == '–' {
+			// Han text can break between ideographs. Fit whole glyphs,
+			// without carrying a fraction of one onto the next line.
+			han := unicode.Is(unicode.Han, r)
+			if han && start < i {
+				place(word[start:i], gap)
+				start, gap = i, 0
+			}
+			if han || r == '-' || r == '/' || r == '‐' || r == '–' {
 				end := i + utf8.RuneLen(r)
 				place(word[start:end], gap)
 				start, gap = end, 0

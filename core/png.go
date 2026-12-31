@@ -90,7 +90,9 @@ func exifFieldOK(parent, tag uint16, typ, count int, value []byte, order binary.
 			return true
 		case 0x0106: // PhotometricInterpretation (zero is WhiteIsZero)
 			return typ == 3 && count == 1
-		case 0x010e, 0x010f, 0x0110, 0x0131: // ImageDescription, Make, Model, Software
+		case 0x010e, 0x010f, 0x0110, 0x0131, 0x013b, 0x8298:
+			// ImageDescription, Make, Model, Software, Artist, Copyright.
+			// The directory reader checks ASCII bytes and the final NUL.
 			return typ == 2
 		case 0x0103, 0x0115: // Compression, SamplesPerPixel
 			return typ == 3 && count == 1 && order.Uint16(value) != 0
@@ -114,18 +116,30 @@ func exifFieldOK(parent, tag uint16, typ, count int, value []byte, order binary.
 		switch tag {
 		case 0: // GPSVersionID
 			return typ == 1 && count == 4
-		case 1: // GPSLatitudeRef, including the ASCII terminator
+		case 1, 19: // GPSLatitudeRef, GPSDestLatitudeRef
 			return typ == 2 && count == 2 && (value[0] == 'N' || value[0] == 'S') && value[1] == 0
-		case 2: // GPSLatitude
+		case 2, 20: // GPSLatitude, GPSDestLatitude
 			return typ == 5 && count == 3 && gpsCoordinateOK(value, order, 90)
-		case 3: // GPSLongitudeRef
+		case 3, 21: // GPSLongitudeRef, GPSDestLongitudeRef
 			return typ == 2 && count == 2 && (value[0] == 'E' || value[0] == 'W') && value[1] == 0
-		case 4: // GPSLongitude
+		case 4, 22: // GPSLongitude, GPSDestLongitude
 			return typ == 5 && count == 3 && gpsCoordinateOK(value, order, 180)
 		case 5: // GPSAltitudeRef
 			return typ == 1 && count == 1 && value[0] <= 3
-		case 6: // GPSAltitude
+		case 6, 13: // GPSAltitude, GPSSpeed
 			return rational()
+		case 7: // GPSTimeStamp: three unsigned rationals in UTC.
+			if typ != 5 || count != 3 {
+				return false
+			}
+			for i, limit := range [...]uint64{24, 60, 61} { // allow leap seconds
+				num := uint64(order.Uint32(value[8*i:]))
+				den := uint64(order.Uint32(value[8*i+4:]))
+				if den == 0 || num >= limit*den {
+					return false
+				}
+			}
+			return true
 		}
 	}
 	return true
@@ -176,7 +190,7 @@ func exifOK(d []byte) bool {
 		}
 		regions = append(regions, region{start: pos - 2, end: pos + n*12 + 4, directory: true})
 		var previous uint16
-		bitDepths := 0
+		bitDepths, samples := 0, 0
 		rgb := false
 		for j := 0; j < n; j++ {
 			tag, typ := order.Uint16(d[pos:]), int(order.Uint16(d[pos+2:]))
@@ -203,8 +217,6 @@ func exifOK(d []byte) bool {
 			if typ == 2 && d[at+size-1] != 0 || !exifFieldOK(parent, tag, typ, count, d[at:at+size], order) {
 				return false
 			}
-			// Both tags precede SamplesPerPixel in this sorted IFD. Extra
-			// channels (such as alpha) are allowed in addition to RGB.
 			if parent == 0 {
 				switch tag {
 				case 0x0102:
@@ -212,10 +224,7 @@ func exifOK(d []byte) bool {
 				case 0x0106:
 					rgb = order.Uint16(d[at:]) == 2
 				case 0x0115:
-					samples := int(order.Uint16(d[at:]))
-					if bitDepths != 0 && bitDepths != samples || rgb && samples < 3 {
-						return false
-					}
+					samples = int(order.Uint16(d[at:]))
 				}
 			}
 			switch tag {
@@ -246,6 +255,14 @@ func exifOK(d []byte) bool {
 				queue = append(queue, directory{offset(pos + 8), tag})
 			}
 			pos += 12
+		}
+		// Either field can describe the channel count on its own. If
+		// present, both must agree and RGB needs at least three channels.
+		if bitDepths != 0 && samples != 0 && bitDepths != samples {
+			return false
+		}
+		if channels := max(bitDepths, samples); rgb && channels != 0 && channels < 3 {
+			return false
 		}
 		if next := offset(pos); next != 0 {
 			queue = append(queue, directory{next, parent})

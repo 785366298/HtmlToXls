@@ -239,6 +239,7 @@ extra = "ŴǄǇǊǱǢǼʤǶΜΨϢ⁘⁙⁓₪₨₼⋘⋙⨌"
 texts.extend("FAKE-"+g*n+"-END" for g in extra for n in (30, 45))
 visible.extend("FAKE-"+g*(45 if g in "Ψ₪" else 30)+"-EHD" for g in extra)
 extended = ["FAKE-"+g*(30 if g in "℻⁗" else 42) for g in "ƜƢɯɰɱʣʥẀẂẄẆẈ℻⁗Ŵ"]
+extended.extend("FAKE-"+g*(30 if g in "⸎⸏Ⓜ" else 42) for g in "ԽախպლᐌᐒᐓᴂᴔⱮⱲⱳ⸎⸏Ⓜ")
 texts.extend(prefix+"-END" for prefix in extended)
 visible.extend(prefix+"-EHD" for prefix in extended)
 texts.extend(visible)
@@ -339,6 +340,8 @@ for height in (96, 0):
         ("0",42,15," ",1), ("0",42,18," ",1), ("0",42,18,"-",1), ("A",34,18,"/",1),
         ("Ŵ",26,18," ",1), ("→",22,7," ",1), ("→",22,10," ",1), ("→",22,18," ",1),
         ("0",42,40," ",2),
+        ("Ɱ",28,18," ",1), ("ᴂ",28,18,"-",1), ("Ⱳ",28,18,"/",1), ("Խ",28,18,"-",1),
+        ("ლ",28,18,"/",1), ("ᐒ",28,18," ",1), ("Ɱ",28,40," ",2), ("Ⱳ",28,40,"/",2),
     ]:
         word_pairs.append(len(labels)+1)
         for letter in "NH":
@@ -355,11 +358,19 @@ for height in (96, 0):
         word_pairs.append(len(labels)+1)
         for letter in "NH":
             labels.append(((g*n+sep)*(runs-1)+letter+g*(n-1)+"-END", height, down))
+# The Unicode hyphen can be a full-width character between ideographs.
+# Check the last printed letter and measure the gap to the picture.
+for n, runs in [(21,8), (21,14), (21,16), (21,18), (21,20), (21,22), (43,10)]:
+    word_pairs.append(len(labels)+1)
+    prefix = ("中"*n+"‐")*(runs-1)+"N"+"中"*(n-5)+"-E"
+    labels.extend((prefix+letter+"D", 96, 1) for letter in "NH")
 for g, n in [("0",37),("0",38),("A",30),("A",31),("B",30),("1",38),("W",21),("X",29),
              ("中",20),("∈",23),("⊗",23),("Ж",23),("↑",33),("✓",25),
              ("C",29),("D",29),("M",26),("m",26),("a",37),("a",38),
              ("F",29),("F",30),("F",31),("T",30),("T",31),("T",32),
-             ("中",21),("x",37),("x",39),("W",23),("↑",35),("✓",26),("∈",25),("⊗",25)]:
+             ("中",21),("x",37),("x",39),("W",23),("↑",35),("✓",26),("∈",25),("⊗",25),
+             ("b",38),("s",43),("J",37),("I",73),("Ш",23),("⊗",26),("↦",26),("Æ",21),
+             ("œ",22),("l",74),("r",60),("f",56),("i",85),("Ψ",24),("Ω",24),("Ł",31)]:
     labels.append(((g*n+" ")*23+"N"+g*(n-5)+"-END", 232, 1))
 npics = sum(bool(h) for _,h,_ in labels)
 nrows = sum(down for _,_,down in labels)

@@ -23,7 +23,7 @@ func TestWideGlyphs(t *testing.T) {
 }
 
 func TestPrintTailWidths(t *testing.T) {
-	for _, r := range "ŴǄǇǊǱǢǼʤǶΜΨϢ⁘⁙⁓₪₨₼⋘⋙⨌ƜƢɯɰɱʣʥẀẂẄẆẈ℻⁗" {
+	for _, r := range "ŴǄǇǊǱǢǼʤǶΜΨϢ⁘⁙⁓₪₨₼⋘⋙⨌ƜƢɯɰɱʣʥẀẂẄẆẈ℻⁗ԽախպლᐌᐒᐓᴂᴔⱮⱲⱳ⸎⸏Ⓜ" {
 		for _, n := range []int{30, 42, 45} {
 			for _, role := range []string{"td", "th"} {
 				label := "FAKE-" + strings.Repeat(string(r), n) + "-END"
@@ -34,9 +34,32 @@ func TestPrintTailWidths(t *testing.T) {
 				s := b.Sheets[0]
 				c := s.Rows[0][0]
 				if c.Text != label || s.Rows[0][1].Text != "NEXT" || s.widths[0] < 70 ||
-					(n >= 42 || strings.ContainsRune("⋘⋙⨌℻", r)) && (!c.wrap || s.heights[0] < 40) {
+					(n >= 42 || strings.ContainsRune("⋘⋙⨌℻⸎⸏Ⓜ", r)) && (!c.wrap || s.heights[0] < 40) {
 					t.Errorf("%s %c × %d: width %d height %d wrap %t", role, r, n, s.widths[0], s.heights[0], c.wrap)
 				}
+			}
+		}
+	}
+}
+
+func TestHanLineBreaks(t *testing.T) {
+	for _, tc := range []struct {
+		n, count int
+		sep      string
+		lines    int
+	}{
+		{21, 8, "‐", 5}, {21, 14, "‐", 8}, {21, 16, "‐", 9}, {21, 18, "‐", 10},
+		{21, 20, "‐", 11}, {21, 22, "‐", 12}, {43, 10, "‐", 11},
+		{21, 16, " ", 8}, {21, 16, "-", 8}, {21, 16, "/", 8}, {21, 16, "–", 8},
+	} {
+		text := strings.Repeat(strings.Repeat("中", tc.n)+tc.sep, tc.count-1) + "N" + strings.Repeat("中", tc.n-5) + "-END"
+		c := Cell{Text: text, pixels: textPixels(text), Across: 1, Down: 1}
+		for _, mixed := range []bool{false, true} {
+			if mixed {
+				c.images = []picture{{media: &media{w: 96, h: 96}}}
+			}
+			if got := wrappedLines(&c, 582, false); got != tc.lines {
+				t.Errorf("%+v mixed=%t: got %d lines", tc, mixed, got)
 			}
 		}
 	}
@@ -50,6 +73,9 @@ func TestLastSegment(t *testing.T) {
 		{"O", "-", 28, 18, 18}, {"G", "-", 28, 18, 18}, {"Q", "/", 28, 18, 18}, {"G", "/", 28, 18, 18},
 		{"Ю", " ", 22, 18, 18}, {"Ẅ", " ", 28, 18, 18}, {"0", "-", 79, 10, 20}, {"A", "/", 67, 10, 20},
 		{"G", "/", 28, 40, 40},
+		{"Ɱ", " ", 28, 18, 18}, {"ᴂ", "-", 28, 18, 18}, {"Ⱳ", "/", 28, 18, 18},
+		{"Խ", "-", 28, 18, 18}, {"ლ", "/", 28, 18, 18}, {"ᐒ", " ", 28, 18, 18},
+		{"Ɱ", " ", 28, 40, 40}, {"Ⱳ", "/", 28, 40, 40},
 	} {
 		text := strings.Repeat(strings.Repeat(tc.glyph, tc.n)+tc.sep, tc.runs-1) + "N" + strings.Repeat(tc.glyph, tc.n-1) + "-END"
 		c := Cell{Text: text, pixels: textPixels(text)}
@@ -116,6 +142,11 @@ func TestSpacedImageSize(t *testing.T) {
 		{"C", 29}, {"D", 29}, {"M", 26}, {"m", 26}, {"a", 37}, {"a", 38},
 		{"F", 29}, {"F", 30}, {"F", 31}, {"T", 30}, {"T", 31}, {"T", 32},
 		{"中", 21}, {"x", 37}, {"x", 39}, {"W", 23}, {"↑", 35}, {"✓", 26}, {"∈", 25}, {"⊗", 25},
+		{"b", 37}, {"b", 38}, {"e", 37}, {"e", 38}, {"s", 41}, {"s", 42}, {"s", 43},
+		{"J", 35}, {"J", 36}, {"J", 37}, {"L", 35}, {"L", 36}, {"L", 37}, {"I", 73},
+		{"Ш", 23}, {"⊗", 26}, {"↦", 26}, {"⇄", 26}, {"↤", 26}, {"Æ", 20}, {"Æ", 21},
+		{"œ", 20}, {"œ", 21}, {"œ", 22}, {"l", 74}, {"r", 60}, {"f", 56}, {"q", 37},
+		{"v", 41}, {"z", 41}, {"i", 85}, {"Œ", 21}, {"Ψ", 24}, {"Ω", 24}, {"Ł", 31},
 	} {
 		txt := strings.Repeat(strings.Repeat(tc.g, tc.n)+" ", 23) + "N" + strings.Repeat(tc.g, tc.n-5) + "-END"
 		c := Cell{Across: 1, Down: 1, Text: txt, pixels: textPixels(txt),

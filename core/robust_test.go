@@ -305,12 +305,14 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 		for _, v := range []uint16{0, 1, 2, 3} {
 			check("planar", "eXIf", short(0x11c, v), v == 1 || v == 2)
 		}
-		for _, tag := range []uint16{0x10e, 0x10f, 0x110, 0x131} {
+		for _, tag := range []uint16{0x10e, 0x10f, 0x110, 0x131, 0x13b, 0x8298} {
 			check("image ASCII", "eXIf", entry(tag, 2, 5, []byte("FAKE\x00"), 26), true)
 			check("image SHORT", "eXIf", short(tag, 1), false)
 			check("image high inline", "eXIf", entry(tag, 2, 2, []byte{255, 0}, 0), false)
 			check("image high external", "eXIf", entry(tag, 2, 6, []byte("FAKE\xff\x00"), 26), false)
 		}
+		check("two copyright notices", "eXIf", entry(0x8298, 2, 8, []byte("A\x00BOTH!\x00"), 26), true)
+		check("private artist tag in GPS", "eXIf", gps(short(0x13b, 1)), true)
 		check("binary private", "eXIf", entry(0xc342, 7, 5, []byte("FAKE\xff"), 26), true)
 		for _, samples := range []uint16{1, 2, 3, 4} {
 			fields := two(short(0x103, 1), short(0x106, 2))
@@ -346,10 +348,26 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 			order.PutUint32(v[4:], den)
 			return v
 		}
-		for _, tag := range []uint16{2, 4} {
+		check("speed", "eXIf", gps(rational(13, fraction(1, 2))), true)
+		check("speed denominator", "eXIf", gps(rational(13, zero)), false)
+		check("speed count", "eXIf", gps(rational(13, res, res)), false)
+		check("speed type", "eXIf", gps(short(13, 1)), false)
+		hour, minute, second := fraction(23, 1), fraction(59, 1), fraction(113, 2)
+		check("GPS time", "eXIf", gps(rational(7, hour, minute, second)), true)
+		check("GPS leap second", "eXIf", gps(rational(7, hour, minute, fraction(60, 1))), true)
+		check("GPS time type", "eXIf", gps(short(7, 12)), false)
+		check("GPS time count", "eXIf", gps(rational(7, hour, minute)), false)
+		for i, limit := range []uint32{24, 60, 61} {
+			parts := [][]byte{hour, minute, second}
+			parts[i] = fraction(2*limit, 2)
+			check("GPS time range", "eXIf", gps(rational(7, parts...)), false)
+			parts[i] = zero
+			check("GPS time denominator", "eXIf", gps(rational(7, parts...)), false)
+		}
+		for _, tag := range []uint16{2, 4, 20, 22} {
 			unit := fraction(0, 1)
 			maxDeg := uint32(90)
-			if tag == 4 {
+			if tag == 4 || tag == 22 {
 				maxDeg = 180
 			}
 			limit := fraction(maxDeg, 1)
@@ -370,6 +388,10 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 		check("zero bits", "eXIf", short(0x102, 0), false)
 		check("grayscale", "eXIf", two(short(0x102, 8), short(0x115, 1)), true)
 		check("bits disagree with samples", "eXIf", two(short(0x102, 8), short(0x115, 3)), false)
+		photoRGB := short(0x106, 2)
+		check("RGB one depth without sample count", "eXIf", two(short(0x102, 8), photoRGB), false)
+		check("RGB two depths without sample count", "eXIf", two(entry(0x102, 3, 2, pair, 0), photoRGB), false)
+		check("grayscale without sample count", "eXIf", two(short(0x102, 8), short(0x106, 1)), true)
 		// An out-of-line value follows both entries and the next-IFD pointer.
 		bits := entry(0x102, 3, 3, nil, 0)
 		order.PutUint32(bits[18:], 38)
@@ -378,6 +400,10 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 			rgb = append(rgb, pair[2:]...)
 		}
 		check("RGB bits", "eXIf", rgb, true)
+		for _, count := range []uint32{3, 4} {
+			order.PutUint32(bits[14:], count)
+			check("RGB depths without sample count", "eXIf", append(two(bits, photoRGB), bytes.Repeat(pair[2:], int(count))...), true)
+		}
 		check("exposure ASCII", "eXIf", child(ascii(0x829a)), false)
 		check("private exposure outside Exif", "eXIf", ascii(0x829a), true)
 		exposure := entry(0x829a, 5, 1, nil, 0)
@@ -385,7 +411,9 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 		check("exposure", "eXIf", append(child(exposure), res...), true)
 		check("invalid exposure denominator", "eXIf", append(child(exposure), make([]byte, 8)...), false)
 		for _, ref := range []string{"E\x00", "W\x00", "N\x00", "E", "E\x00\x00"} {
-			check("longitude ref", "eXIf", gps(entry(3, 2, uint32(len(ref)), []byte(ref), 0)), ref == "E\x00" || ref == "W\x00")
+			for _, tag := range []uint16{3, 21} {
+				check("longitude ref", "eXIf", gps(entry(tag, 2, uint32(len(ref)), []byte(ref), 0)), ref == "E\x00" || ref == "W\x00")
+			}
 		}
 		check("longitude ref SHORT", "eXIf", gps(short(3, 2)), false)
 		check("tag three outside GPS", "eXIf", short(3, 2), true)
@@ -401,8 +429,10 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 			check("pixel dimension pair", "eXIf", child(entry(tag, 3, 2, pair, 0)), false)
 			check("pixel dimension outside Exif", "eXIf", ascii(tag), true)
 		}
-		for _, ref := range []string{"N\x00", "S\x00", "X\x00", "N", "N\x00\x00"} {
-			check("latitude ref", "eXIf", gps(entry(1, 2, uint32(len(ref)), []byte(ref), 0)), ref == "N\x00" || ref == "S\x00")
+		for _, ref := range []string{"N\x00", "S\x00", "E\x00", "X\x00", "N", "N\x00\x00"} {
+			for _, tag := range []uint16{1, 19} {
+				check("latitude ref", "eXIf", gps(entry(tag, 2, uint32(len(ref)), []byte(ref), 0)), ref == "N\x00" || ref == "S\x00")
+			}
 		}
 		check("latitude ref SHORT", "eXIf", gps(short(1, 5)), false)
 		check("tag one outside GPS", "eXIf", short(1, 5), true)
