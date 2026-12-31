@@ -248,3 +248,83 @@ func TestPNGICCPayloads(t *testing.T) {
 	copy(desc[12:], "FAKE")
 	checkICC(t, "legacy description", p, testICCProfile("desc", desc), true)
 }
+
+func TestICCLocalizedUTF16(t *testing.T) {
+	p := singlePixelPNG(t, 2)
+	// Two language records sharing one string, including boundary slices.
+	const pair = "\xd8\x00\xdc\x00"
+	for _, tag := range []string{"desc", "cprt"} {
+		for _, tc := range []struct {
+			text          string
+			start, length int
+			good          bool
+		}{
+			{pair, 0, 4, true}, {"\x00X" + pair, 2, 4, true}, {pair + "\x00Y", 4, 2, true},
+			{"\xd8\x00", 0, 2, false}, {"\xdc\x00", 0, 2, false}, {"\xd8\x00\x00X", 0, 4, false},
+			{"\x00X\xd8\x00\x00Y", 0, 6, false}, {pair, 0, 2, false}, {pair, 2, 2, false},
+		} {
+			d := make([]byte, 40)
+			copy(d, "mluc")
+			be.PutUint32(d[8:], 2)
+			be.PutUint32(d[12:], 12)
+			copy(d[16:], "enUS")
+			be.PutUint32(d[20:], uint32(len(tc.text)))
+			be.PutUint32(d[24:], 40)
+			copy(d[28:], "frFR")
+			be.PutUint32(d[32:], uint32(tc.length))
+			be.PutUint32(d[36:], uint32(40+tc.start))
+			checkICC(t, fmt.Sprintf("%s mluc %+v", tag, tc), p, testICCProfile(tag, append(d, tc.text...)), tc.good)
+		}
+	}
+	// Many records pointing at the same large string must share the scan.
+	const count = 8192
+	const end = 16 + 12*count
+	d := make([]byte, end+65536)
+	copy(d, "mluc")
+	be.PutUint32(d[8:], count)
+	be.PutUint32(d[12:], 12)
+	for i := 16; i < end; i += 12 {
+		be.PutUint32(d[i+4:], 65536)
+		be.PutUint32(d[i+8:], end)
+	}
+	if !iccLocalizedOK(d) {
+		t.Fatal("shared strings rejected")
+	}
+}
+
+func TestICCLegacyText(t *testing.T) {
+	p := singlePixelPNG(t, 2)
+	check := func(tag, name string, value []byte, good bool) {
+		t.Helper()
+		profile := testICCProfile(tag, value)
+		profile[8], profile[9] = 2, 0x10
+		checkICC(t, name, p, profile, good)
+	}
+	text := []byte("text\x00\x00\x00\x00")
+	for _, s := range []string{"", "FAKE", "FAKE\xff\x00", "FAKE\x00X\x00", "FAKE\x00"} {
+		check("cprt", fmt.Sprintf("text %q", s), append(text, s...), s == "FAKE\x00")
+	}
+	desc := make([]byte, 95)
+	copy(desc, "desc")
+	be.PutUint32(desc[8:], 5)
+	copy(desc[12:], "FAKE")
+	for _, size := range []int{8, 12, 16, 17, 24, 25, 94, 95} {
+		check("desc", fmt.Sprintf("description size %d", size), desc[:size], size == 95)
+	}
+	for _, pos := range []int{4, 8, 12, 16, 21, 27} {
+		bad := bytes.Clone(desc)
+		bad[pos] = 0xff
+		check("desc", fmt.Sprintf("bad field at %d", pos), bad, false)
+	}
+	// The optional Unicode and ScriptCode counts include their terminators.
+	full := append(bytes.Clone(desc[:25]), 0x54, 0x08, 0, 0)
+	be.PutUint32(full[21:], 2)
+	full = append(full, desc[25:]...)
+	full[31], full[32] = 2, 0x80
+	check("desc", "non-ASCII ScriptCode", full, true)
+	for _, pos := range []int{28, 33} {
+		bad := bytes.Clone(full)
+		bad[pos] = 1
+		check("desc", "missing optional terminator", bad, false)
+	}
+}

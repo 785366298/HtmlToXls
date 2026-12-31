@@ -13,32 +13,32 @@ var (
 	dosError    = ntdll.NewProc("RtlNtStatusToDosError")
 )
 
+// Deny write sharing from the final read through publication. The handle
+// refers to the file opened through the pinned directory, even on a move.
+func (t *Output) openForPublish(name string) (*os.File, error) {
+	temp, err := t.root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer temp.Close()
+	const deleteAccess = 0x10000
+	const share = syscall.FILE_SHARE_READ | syscall.FILE_SHARE_DELETE
+	h, _, callErr := reopenFile.Call(temp.Fd(), syscall.GENERIC_READ|deleteAccess|syscall.SYNCHRONIZE, share, 0)
+	if syscall.Handle(h) == syscall.InvalidHandle {
+		return nil, callErr
+	}
+	return os.NewFile(h, temp.Name()), nil
+}
+
 // Use FileRenameInformation with ReplaceIfExists=false. Root.Rename always
 // allows replacement, and Root.Link would exclude FAT and exFAT volumes.
 // Both handles come from the pinned directory. Only a leaf name goes to NT.
-func (t *Output) publishNew(name string, original os.FileInfo) (moved bool, err error) {
+func (t *Output) publishNew(_ string, temp *os.File) (moved bool, err error) {
 	dir, err := t.root.Open(".")
 	if err != nil {
 		return false, err
 	}
 	defer dir.Close()
-	temp, err := t.root.Open(name)
-	if err != nil {
-		return false, err
-	}
-	defer temp.Close()
-	if info, err := temp.Stat(); err != nil || !os.SameFile(info, original) {
-		return false, errTempChanged
-	}
-
-	const deleteAccess = 0x10000
-	const share = syscall.FILE_SHARE_READ | syscall.FILE_SHARE_WRITE | syscall.FILE_SHARE_DELETE
-	h, _, callErr := reopenFile.Call(temp.Fd(), deleteAccess|syscall.SYNCHRONIZE, share, 0)
-	if syscall.Handle(h) == syscall.InvalidHandle {
-		return false, callErr
-	}
-	defer syscall.CloseHandle(syscall.Handle(h))
-
 	var rename struct {
 		ReplaceIfExists byte
 		RootDirectory   uintptr
@@ -54,7 +54,7 @@ func (t *Output) publishNew(name string, original os.FileInfo) (moved bool, err 
 	copy(rename.FileName[:], leaf)
 	const fileRenameInformation = 10
 	var iosb [2]uintptr // IO_STATUS_BLOCK
-	status, _, _ := setFileInfo.Call(h, uintptr(unsafe.Pointer(&iosb)), uintptr(unsafe.Pointer(&rename)),
+	status, _, _ := setFileInfo.Call(temp.Fd(), uintptr(unsafe.Pointer(&iosb)), uintptr(unsafe.Pointer(&rename)),
 		unsafe.Sizeof(rename), fileRenameInformation)
 	if uint32(status) != 0 {
 		code, _, _ := dosError.Call(status)

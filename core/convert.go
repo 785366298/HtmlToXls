@@ -73,7 +73,7 @@ func (t *Output) Convert(input string, force bool, progress Progress) (Report, e
 		return report, e
 	}
 	phase("正在生成 Excel 工作簿…")
-	e = t.publish(force, b.Write, &source)
+	e = t.publish(force, b.Write, &source, progress)
 	if e != nil {
 		return report, e
 	}

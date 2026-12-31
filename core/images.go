@@ -120,7 +120,7 @@ func (b *Book) image(s *Sheet, c *Cell, src, alt string) string {
 			return skip(&r.Broken)
 		case gifLimit:
 			return skip(&r.Limit)
-		case gifMulti:
+		case gifUnsupported:
 			return skip(&r.Unsupported)
 		}
 		var im image.Image
@@ -194,7 +194,7 @@ type gifStatus int
 const (
 	gifBroken gifStatus = iota
 	gifSingle
-	gifMulti
+	gifUnsupported
 	gifLimit
 )
 
@@ -243,6 +243,8 @@ func checkGIF(d []byte, budget *imageBudget) (*gifFrame, gifStatus) {
 	background := -1
 	var decoder lzw.Reader
 	frames := 0
+	hasText := false
+	u := func(i int) int { return int(le.Uint16(d[i:])) }
 	pending := -1
 	transparent := -1
 	subBlocks := func(collect bool) ([]byte, bool) {
@@ -268,11 +270,11 @@ func checkGIF(d []byte, budget *imageBudget) (*gifFrame, gifStatus) {
 		pos++
 		switch d[start] {
 		case 0x3b:
-			if pending >= 0 || pos != len(d) || frames == 0 {
+			if pending >= 0 || pos != len(d) || frames == 0 && !hasText {
 				return nil, gifBroken
 			}
-			if frames > 1 {
-				return nil, gifMulti
+			if frames > 1 || hasText {
+				return nil, gifUnsupported
 			}
 			return &gifFrame{append(out, 0x3b), background}, gifSingle
 		case 0x21:
@@ -298,6 +300,14 @@ func checkGIF(d []byte, budget *imageBudget) (*gifFrame, gifStatus) {
 				}
 				pending = -1
 				transparent = -1
+				if u(pos+5) == 0 || u(pos+7) == 0 || u(pos+1)+u(pos+5) > u(6) || u(pos+3)+u(pos+7) > u(8) || d[pos+9] == 0 || d[pos+10] == 0 {
+					return nil, gifBroken
+				}
+				// Plain text paints glyphs that gif.Decode cannot preserve.
+				// Keep validating all sub-blocks and later frames, so a
+				// damaged GIF is still reported as broken.
+				pos += 13
+				hasText = hasText || pos < len(d) && d[pos] != 0
 			case 0xff:
 				if d[pos] != 11 {
 					return nil, gifBroken
@@ -313,7 +323,6 @@ func checkGIF(d []byte, budget *imageBudget) (*gifFrame, gifStatus) {
 			if pos+9 > len(d) {
 				return nil, gifBroken
 			}
-			u := func(i int) int { return int(le.Uint16(d[i:])) }
 			w, h := u(pos+4), u(pos+6)
 			if w == 0 || h == 0 || w+u(pos) > u(6) || h+u(pos+2) > u(8) {
 				return nil, gifBroken

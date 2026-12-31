@@ -152,12 +152,20 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		return weight(665, 742), 0
 	case 'z':
 		return 665, 0
-	case 'f', 't', 'ŧ', '[', ']', '!', ':', ';':
+	// Calibrate repeated narrow letters at the hyphen wrap boundary.
+	// Rounding each advance up costs an entire line on long pairs.
+	case 'f', 't':
+		return weight(369, 444), 0
+	case 'I':
+		return 369, 0
+	case 'i':
+		return weight(293, 369), 0
+	case 'ŧ', '[', ']', '!', ':', ';':
 		return weight(370, 445), 0
-	case 'I', '.', ',', 'î', 'í', 'ì', 'ï':
+	case '.', ',', 'î', 'í', 'ì', 'ï':
 		return 370, 0
 	case 'r':
-		return weight(444, 520), 0
+		return weight(440, 516), 0
 	case '(', ')', '-':
 		// A retained hyphen takes 4.44 px. A slash also needs room
 		// for the following glyph, accounted for in wrappedLines.
@@ -176,6 +184,14 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		return weight(889, 930), 0
 	// Calibrated at the wrap boundaries of consecutive symbol runs
 	// in Calc. Some neighboring signs use different fallback faces.
+	case '≅', '∼', '∽', '∓', '∗':
+		return 1119, 0
+	case '∣':
+		return 665, 0
+	case '≢':
+		return 1334, 0
+	case '≔':
+		return weight(1334, 1404), 0
 	case '∝':
 		return 938, 0
 	case '≡':
@@ -198,13 +214,21 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		return weight(1155, 1135), 0
 	case '№':
 		return weight(1430, 1486), 0
-	case 'i', 'j', 'l':
+	case 'j', 'l':
 		return weight(294, 370), 0
-	case 'A', 'B', 'K', 'Å', 'Á', 'À', 'Â', 'Ã', 'Ä', 'Δ', 'В':
+	case 'A':
+		return weight(889, 955), 0
+	case 'X':
+		return 889, 0
+	case 'C':
+		return 955, 0
+	case 'W':
+		return 1250, 0
+	case 'B', 'K', 'Å', 'Á', 'À', 'Â', 'Ã', 'Ä', 'Δ', 'В':
 		return weight(900, 963), 0
-	case 'E', 'P', 'S', 'V', 'X', 'Y', 'Ε', 'É', 'È', 'Ê', 'Ë':
+	case 'E', 'P', 'S', 'V', 'Y', 'Ε', 'É', 'È', 'Ê', 'Ë':
 		return 900, 0
-	case 'C', 'D', 'H', 'N', 'R', 'U', 'Π', 'Я', 'Ç', 'Ñ', 'Ü', 'Ù':
+	case 'D', 'H', 'N', 'R', 'U', 'Π', 'Я', 'Ç', 'Ñ', 'Ü', 'Ù':
 		return 960, 0
 	case 'w':
 		return weight(960, 1040), 0
@@ -263,7 +287,7 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 	case 'З':
 		return weight(806, 836), 0
 	case 'α':
-		return weight(772, 820), 0
+		return weight(772, 818), 0
 	case 'β':
 		return weight(760, 815), 0
 	case 'µ': // Micro sign (U+00B5) has its own bold face.
@@ -271,7 +295,7 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 	case 'μ':
 		return weight(762, 809), 0
 	case 'ω':
-		return weight(1041, 1126), 0
+		return weight(1041, 1123), 0
 	case 'π':
 		return weight(919, 1021), 0
 	case 'δ':
@@ -283,7 +307,7 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 	case 'ε':
 		return weight(594, 632), 0
 	case 'θ':
-		return weight(738, 725), 0
+		return weight(738, 716), 0
 	case 'σ':
 		return weight(825, 913), 0
 	case '∑':
@@ -342,7 +366,7 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 	switch {
 	case r >= '0' && r <= '9':
 		return weight(738, 742), 0
-	case r == 'W' || r == 'Ŵ' || r == 'œ' || r >= 'Ẁ' && r <= 'Ẉ' && unicode.IsUpper(r):
+	case r == 'Ŵ' || r == 'œ' || r >= 'Ẁ' && r <= 'Ẉ' && unicode.IsUpper(r):
 		advance = 1250
 	case strings.ContainsRune("ɯɰɱ", r):
 		advance = 1100
@@ -368,7 +392,7 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 	case r >= 0x2295 && r <= 0x229f || strings.ContainsRune("↤↦⇄⇆⇌", r):
 		advance, flowAdjustment = 1110, 90
 	case r == '↑' || r == '↓':
-		advance, flowAdjustment = 665, 185
+		return 665, weight(185, 270)
 	case r == '✓':
 		advance, flowAdjustment = 1110, 40
 	case r == '←' || r == '→':

@@ -73,3 +73,31 @@ func TestGIFLaterFrames(t *testing.T) {
 		t.Fatal(status, budget)
 	}
 }
+
+func TestGIFPlainText(t *testing.T) {
+	const header = "\x21\x01\x0c\x00\x00\x00\x00\x04\x00\x04\x00\x01\x01\x00\x01"
+	const drawing = header + "\x02FA\x02KE\x00"
+	for _, tc := range []struct {
+		name, body  string
+		unsupported bool
+	}{
+		{"before frame", drawing + gifTile, true}, {"after frame", gifTile + drawing, true},
+		{"text alone", drawing, true}, {"spaces", header + "\x01 \x00" + gifTile, true},
+		{"truncated", gifTile + header + "\x07FA", false},
+		{"bad palette", header[:14] + "\x02\x01X\x00" + gifTile, false},
+		{"bad header", header[:2] + "\x0b" + drawing[3:] + gifTile, false},
+		{"bad grid", header[:7] + "\x05" + drawing[8:] + gifTile, false},
+		{"bad next frame", drawing + gifTile[:12], false},
+		{"broken trailer", drawing + gifTile + ";", false},
+	} {
+		b := parsed(t, tableOf("A"+tagged("gif", []byte(gifScreen+tc.body+";"))+"B<td>NEXT"))
+		want := Report{Sheets: 1, Rows: 1, Broken: 1}
+		if tc.unsupported {
+			want.Unsupported, want.Broken = 1, 0
+		}
+		row := b.Sheets[0].Rows[0]
+		if b.Report != want || len(b.media) > 0 || len(row[0].images) > 0 || row[0].Text != "A[图片: FAKE…]B" || row[1].Text != "NEXT" {
+			t.Errorf("%s: got %+v, %q", tc.name, b.Report, row[0].Text)
+		}
+	}
+}

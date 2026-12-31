@@ -505,6 +505,23 @@ for bold in (False, True):
         label = (g*n+sep+g*m+sep)*11+g*n+sep+"N"+g*(m-5)+"-END"
         labels.append((label, 232, 1))
         panel_cases += 1
+    # Near-boundary Latin and Greek runs, plus fallback math faces.
+    # These 100 full-size controls cover both body and header typography.
+    runs = ([("I",155), ("W",42), ("t",129), ("r",111), ("f",129), ("i",155),
+             ("A",60), ("X",64), ("C",60), ("α",70), ("ω",51), ("θ",80), ("↑",79)]
+            if bold else [("I",155), ("t",155), ("r",130), ("f",155), ("i",195),
+                          ("A",64), ("X",64), ("C",60)])
+    short = [(g, n, "-") for g, n in runs]
+    short.extend((g, n, sep) for g in "≅∼∽∓∣∗" for n in (41, 44, 47) for sep in " -")
+    short.extend([("≢",41," "), ("≢",41,"-"), ("≔",41," ")])
+    if not bold:
+        short.append(("≔",41,"-"))
+    assert len(short) == (52 if bold else 48)
+    for g, total, sep in short:
+        n, m = total//2, (total+1)//2
+        label = (g*n+sep+g*m+sep)*11+g*n+sep+"N"+g*(m-5)+"-END"
+        labels.append((label, 232, 1))
+        panel_cases += 1
     # All twenty circled numbers, including the font change after ⑩.
     length = 25 if bold else 24
     for code in range(0x2460, 0x2474):
@@ -529,7 +546,7 @@ for bold in (False, True):
             word_pairs.append(len(labels)+1)
             labels.extend(((g*n+sep)*(runs-1)+letter+last+"-END",h,down) for letter in "NH")
 assert len(word_pairs)-previous_pairs == (39+42-6) + 40 + 9*9
-assert panel_cases == 13+44
+assert panel_cases == 13+44+100
 assert len(labels)-fallback_start == 2*(30+39+42-6+40+9*9)+panel_cases
 
 # Bold last-word changes must be visible on plain, illustrated and merged rows.

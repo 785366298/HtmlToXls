@@ -92,6 +92,16 @@ func exifCommentOK(d []byte) bool {
 	return false
 }
 
+// The JPEG thumbnail in IFD1 is described by two LONG fields whose values
+// are offsets and lengths relative to the eXIf payload. Checking each field's
+// own storage does not prove that the combined byte range exists.
+func exifThumbnailOK(offset, length uint32, total int) bool {
+	if offset < 8 || length == 0 {
+		return false
+	}
+	return uint64(offset)+uint64(length) <= uint64(total)
+}
+
 // The three unsigned RATIONALs may include fractional degrees or minutes.
 // Sum exactly so even a tiny fraction of a second past a pole is rejected.
 func gpsCoordinateOK(value []byte, order binary.ByteOrder, limit int64) bool {
@@ -287,10 +297,11 @@ func exifOK(d []byte) bool {
 	}
 	offset := func(at int) int { return int(order.Uint32(d[at:])) }
 	type directory struct {
-		pos    int
-		parent uint16
+		pos       int
+		parent    uint16
+		thumbnail bool
 	}
-	queue := []directory{{offset(4), 0}}
+	queue := []directory{{offset(4), 0, false}}
 	seen := map[int]bool{}
 	type region struct {
 		start, end                  int
@@ -300,7 +311,7 @@ func exifOK(d []byte) bool {
 	sizes := [...]int{0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8, 4}
 	remaining := len(d) / 12
 	for len(queue) > 0 {
-		pos, parent := queue[0].pos, queue[0].parent
+		pos, parent, thumbnail := queue[0].pos, queue[0].parent, queue[0].thumbnail
 		queue = queue[1:]
 		if pos < 8 || pos%2 != 0 || pos+6 > len(d) || seen[pos] {
 			return false
@@ -316,6 +327,8 @@ func exifOK(d []byte) bool {
 		var previous uint16
 		bitDepths, samples := 0, 0
 		rgb := false
+		var thumbnailOffset, thumbnailLength uint32
+		hasThumbnailField := false
 		for j := 0; j < n; j++ {
 			tag, typ := order.Uint16(d[pos:]), int(order.Uint16(d[pos+2:]))
 			if j > 0 && tag <= previous || typ == 0 || typ >= len(sizes) {
@@ -346,6 +359,17 @@ func exifOK(d []byte) bool {
 			}
 			if typ == 2 && d[at+size-1] != 0 || !exifFieldOK(parent, tag, typ, count, d[at:at+size], order) {
 				return false
+			}
+			if thumbnail && (tag == 0x0201 || tag == 0x0202) {
+				if typ != 4 || count != 1 {
+					return false
+				}
+				hasThumbnailField = true
+				if tag == 0x0201 {
+					thumbnailOffset = order.Uint32(d[at:])
+				} else {
+					thumbnailLength = order.Uint32(d[at:])
+				}
 			}
 			if parent == 0 {
 				switch tag {
@@ -382,9 +406,15 @@ func exifOK(d []byte) bool {
 				if count != 1 || typ != 4 {
 					return false
 				}
-				queue = append(queue, directory{offset(pos + 8), tag})
+				queue = append(queue, directory{offset(pos + 8), tag, false})
 			}
 			pos += 12
+		}
+		if hasThumbnailField {
+			if !exifThumbnailOK(thumbnailOffset, thumbnailLength, len(d)) {
+				return false
+			}
+			regions = append(regions, region{start: int(thumbnailOffset), end: int(thumbnailOffset) + int(thumbnailLength)})
 		}
 		// Either field can describe the channel count on its own. If
 		// present, both must agree and RGB needs at least three channels.
@@ -395,7 +425,7 @@ func exifOK(d []byte) bool {
 			return false
 		}
 		if next := offset(pos); next != 0 {
-			queue = append(queue, directory{next, parent})
+			queue = append(queue, directory{next, parent, parent == 0})
 		}
 	}
 	// Out-of-line values may share storage, but cannot cover any part of
@@ -431,6 +461,28 @@ func exifOK(d []byte) bool {
 				subsecondEnd = r.end
 			}
 		}
+	}
+	return true
+}
+
+// iTXt permits an empty tag. Otherwise its language subtags are ASCII,
+// unlike the UTF-8 translated keyword and text that follow it.
+func pngLanguageOK(tag []byte) bool {
+	if len(tag) == 0 {
+		return true
+	}
+	primary := true
+	for part := range bytes.SplitSeq(tag, []byte{'-'}) {
+		if len(part) == 0 || len(part) > 8 {
+			return false
+		}
+		for _, c := range part {
+			if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || !primary && c >= '0' && c <= '9' {
+				continue
+			}
+			return false
+		}
+		primary = false
 	}
 	return true
 }
@@ -472,14 +524,112 @@ func iccLocalizedOK(d []byte) bool {
 	if end > uint64(len(d)) {
 		return false
 	}
+	type span struct{ start, end int }
+	var spans []span
 	for pos := 16; pos < int(end); pos += 12 {
 		length := uint64(be.Uint32(d[pos+4:]))
 		offset := uint64(be.Uint32(d[pos+8:]))
 		if length%2 != 0 || offset < end || offset+length > uint64(len(d)) {
 			return false
 		}
+		if length == 0 {
+			continue
+		}
+		// Even a substring of a valid string can split a surrogate pair.
+		if d[offset]&0xfc == 0xdc || d[offset+length-2]&0xfc == 0xd8 {
+			return false
+		}
+		spans = append(spans, span{int(offset), int(offset + length)})
+	}
+	// Scan overlapping strings once per byte alignment. A previously
+	// checked range ends at a code point boundary.
+	sort.Slice(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
+	var scanned [2]int
+	for _, r := range spans {
+		parity := r.start & 1
+		if r.end > scanned[parity] {
+			if !utf16BEOK(d[max(r.start, scanned[parity]):r.end]) {
+				return false
+			}
+			scanned[parity] = r.end
+		}
 	}
 	return true
+}
+
+func utf16BEOK(d []byte) bool {
+	if len(d)%2 != 0 {
+		return false
+	}
+	for i := 0; i < len(d); i += 2 {
+		v := be.Uint16(d[i:])
+		switch {
+		case v >= 0xd800 && v <= 0xdbff:
+			if i+2 >= len(d) {
+				return false
+			}
+			low := be.Uint16(d[i+2:])
+			if low < 0xdc00 || low > 0xdfff {
+				return false
+			}
+			i += 2
+		case v >= 0xdc00 && v <= 0xdfff:
+			return false
+		}
+	}
+	return true
+}
+
+func iccASCIIStringOK(d []byte) bool {
+	if len(d) == 0 || d[len(d)-1] != 0 {
+		return false
+	}
+	return asciiBytes(d[:len(d)-1]) && bytes.IndexByte(d[:len(d)-1], 0) < 0
+}
+
+// ICC v2 descType has a counted ASCII string followed by the legacy Unicode
+// and ScriptCode fields. textType stores an ASCII string directly after its
+// eight-byte type header. Their declared payloads must include the complete
+// structures rather than only the common type signature.
+func iccTextOK(d []byte) bool {
+	if len(d) < 8 || be.Uint32(d[4:]) != 0 {
+		return false
+	}
+	switch string(d[:4]) {
+	case "mluc":
+		return iccLocalizedOK(d)
+	case "text":
+		return len(d) >= 9 && iccASCIIStringOK(d[8:])
+	case "desc":
+		if len(d) < 20 {
+			return false
+		}
+		asciiLen := uint64(be.Uint32(d[8:]))
+		if asciiLen == 0 || asciiLen > uint64(len(d)-12) {
+			return false
+		}
+		asciiEnd := 12 + int(asciiLen)
+		if !iccASCIIStringOK(d[12:asciiEnd]) {
+			return false
+		}
+		if asciiEnd+8 > len(d) {
+			return false
+		}
+		unicodeLen := uint64(be.Uint32(d[asciiEnd+4:]))
+		if unicodeLen > uint64((len(d)-asciiEnd-8)/2) {
+			return false
+		}
+		unicodeEnd := asciiEnd + 8 + int(unicodeLen)*2
+		if unicodeEnd+70 > len(d) || unicodeLen != 0 && (be.Uint16(d[unicodeEnd-2:]) != 0 || !utf16BEOK(d[asciiEnd+8:unicodeEnd])) {
+			return false
+		}
+		// ScriptCode uses its own encoding. Its optional count includes
+		// the terminator within a fixed 67-byte field.
+		n := int(d[unicodeEnd+2])
+		return n == 0 || n <= 67 && d[unicodeEnd+2+n] == 0
+	default:
+		return false
+	}
 }
 
 // An ICC header is followed by the tag count and 12-byte directory
@@ -529,7 +679,7 @@ func iccDirectoryOK(d []byte, color int) bool {
 			if size < 20 || (size-8)%12 != 0 || be.Uint32(value[4:]) != 0 {
 				return false
 			}
-		case "mluc": // Older desc and cprt tags can use other text types.
+		case "mluc", "desc", "text":
 			// Scan a shared record table once. Bound work on overlapping tags.
 			if previous, ok := textSizes[offset]; ok {
 				if previous != size {
@@ -537,7 +687,7 @@ func iccDirectoryOK(d []byte, color int) bool {
 				}
 			} else {
 				textBudget -= size
-				if textBudget < 0 || !iccLocalizedOK(value) {
+				if textBudget < 0 || !iccTextOK(value) {
 					return false
 				}
 				textSizes[offset] = size
@@ -755,8 +905,9 @@ func checkPNG(d []byte) bool {
 					return false
 				}
 				compressed = rest[0] == 1
-				_, rest, ok = bytes.Cut(rest[2:], []byte{0})
-				if !ok {
+				var language []byte
+				language, rest, ok = bytes.Cut(rest[2:], []byte{0})
+				if !ok || !pngLanguageOK(language) {
 					return false
 				}
 				var title []byte

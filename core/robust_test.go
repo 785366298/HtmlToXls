@@ -26,7 +26,7 @@ func publish(path string, force bool, write func(io.WriteSeeker) error) error {
 		return err
 	}
 	defer t.Close()
-	return t.publish(force, write, nil)
+	return t.publish(force, write, nil, nil)
 }
 
 func malformed() []string {

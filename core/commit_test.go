@@ -39,7 +39,7 @@ func noTemps(t *testing.T, dir string) {
 
 func TestOutputDirectoryRetarget(t *testing.T) {
 	// Step zero is the interval between a GUI prompt and the worker.
-	for step := 0; step <= 3; step++ {
+	for step := 0; step <= 4; step++ {
 		t.Run(fmt.Sprintf("phase%d", step), func(t *testing.T) {
 			dir := t.TempDir()
 			source, dest, alias := filepath.Join(dir, "source"), filepath.Join(dir, "dest"), filepath.Join(dir, "chosen")
@@ -112,7 +112,7 @@ func TestOutputFileChanged(t *testing.T) {
 					requireOK(t, os.WriteFile(dst, []byte(want), 0600))
 				}
 			})
-			if err == nil || n != 3 {
+			if err == nil || n != 4 {
 				t.Fatalf("phase %d: %v", n, err)
 			}
 			checkFile(t, src, content)
@@ -142,7 +142,7 @@ func TestMoveDuringWrite(t *testing.T) {
 					// Recreate the old path with an unrelated file of the same
 					// temporary name. Cleanup must never touch this directory.
 					requireOK(t, os.Mkdir(dir, 0700))
-					requireOK(t, os.WriteFile(w.(*os.File).Name(), []byte("FAKE-other"), 0600))
+					requireOK(t, os.WriteFile(w.(*tempWriter).file.Name(), []byte("FAKE-other"), 0600))
 					if failWrite {
 						return injected
 					}
@@ -180,7 +180,7 @@ func TestReplacedTemporaryFile(t *testing.T) {
 		writeErr := errors.New("injected failure")
 		var name string
 		err := publish(dst, true, func(w io.WriteSeeker) error {
-			name = w.(*os.File).Name()
+			name = w.(*tempWriter).file.Name()
 			requireOK(t, os.Rename(name, filepath.Join(dir, "moved")))
 			requireOK(t, os.WriteFile(name, []byte("FAKE-other"), 0600))
 			if fail {
@@ -264,4 +264,110 @@ func TestInPlaceEdits(t *testing.T) {
 			noTemps(t, dir)
 		})
 	}
+}
+
+// The verification phase runs synchronously after Sync and Close. Exercise
+// the real converter with no timing dependency and preserve inode and mtime.
+func TestTempContentBeforePublish(t *testing.T) {
+	for _, overwrite := range []bool{false, true} {
+		for _, mode := range []string{"control", "truncate", "append", "header", "sheet-offset", "body", "tail"} {
+			t.Run(fmt.Sprintf("%s/overwrite=%t", mode, overwrite), func(t *testing.T) {
+				dir := t.TempDir()
+				src, dst := filepath.Join(dir, "source.html"), filepath.Join(dir, "result.xls")
+				html := tableOf("FAKE-one") + tableOf(strings.Repeat("文", 32767))
+				requireOK(t, os.WriteFile(src, []byte(html), 0600))
+				var old []byte
+				if overwrite {
+					requireOK(t, os.WriteFile(src, []byte(tableOf("FAKE-previous")), 0600))
+					_, err := Convert(src, dst, false, nil)
+					requireOK(t, err)
+					old, err = os.ReadFile(dst)
+					requireOK(t, err)
+					requireOK(t, os.WriteFile(src, []byte(html), 0600))
+				}
+				var data []byte
+				report, err := Convert(src, dst, overwrite, func(phase string) {
+					if phase != "正在核对文件内容…" {
+						return
+					}
+					files, e := filepath.Glob(filepath.Join(dir, ".htmltoxls-*"))
+					requireOK(t, e)
+					if len(files) != 1 {
+						t.Fatal(files)
+					}
+					path := files[0]
+					before, e := os.Stat(path)
+					requireOK(t, e)
+					data, e = os.ReadFile(path)
+					requireOK(t, e)
+					if len(data) < 65536 || string(data[:8]) != "\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" {
+						t.Fatal("unfinished workbook")
+					}
+					switch mode {
+					case "control":
+						return
+					case "truncate":
+						data = nil
+					case "append":
+						data = append(data, 0)
+					case "header":
+						copy(data, "FAKEFILE")
+					case "sheet-offset":
+						pos := 512
+						for le.Uint16(data[pos:]) != 0x85 {
+							pos += 4 + int(le.Uint16(data[pos+2:]))
+						}
+						data[pos+4] ^= 1
+					case "body":
+						data[65536] ^= 1
+					case "tail":
+						data[len(data)-1] ^= 1
+					}
+					requireOK(t, os.WriteFile(path, data, 0600))
+					requireOK(t, os.Chtimes(path, before.ModTime(), before.ModTime()))
+					after, e := os.Stat(path)
+					requireOK(t, e)
+					if !os.SameFile(before, after) || !before.ModTime().Equal(after.ModTime()) || after.Size() != int64(len(data)) {
+						t.Fatal("fault injection failed")
+					}
+				})
+				checkFile(t, src, html)
+				noTemps(t, dir)
+				if mode == "control" {
+					requireOK(t, err)
+					if report.Sheets != 2 || len(data) == 0 {
+						t.Fatal(report)
+					}
+					checkFile(t, dst, string(data))
+					return
+				}
+				if !errors.Is(err, errTempChanged) || report != (Report{}) {
+					t.Fatalf("got %+v, %v", report, err)
+				}
+				if overwrite {
+					checkFile(t, dst, string(old))
+				} else if _, e := os.Stat(dst); !errors.Is(e, os.ErrNotExist) {
+					t.Fatalf("unexpected publication: %v", e)
+				}
+			})
+		}
+	}
+}
+
+// A post-write reread alone would accept corruption before the first Sync.
+func TestTempContentDuringWrite(t *testing.T) {
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "out.xls")
+	requireOK(t, os.WriteFile(dst, []byte("FAKE-old"), 0600))
+	b := parsed(t, tableOf("FAKE"))
+	err := publish(dst, true, func(w io.WriteSeeker) error {
+		requireOK(t, b.Write(w))
+		_, err := w.(*tempWriter).file.WriteAt([]byte("X"), 512)
+		return err
+	})
+	if !errors.Is(err, errTempChanged) {
+		t.Fatal(err)
+	}
+	checkFile(t, dst, "FAKE-old")
+	noTemps(t, dir)
 }

@@ -162,7 +162,7 @@ func (t *Output) checkDestination() error {
 	return nil
 }
 
-var errTempChanged = errors.New("临时工作簿已被替换")
+var errTempChanged = errors.New("临时工作簿已改变，请重新转换")
 
 // Do not publish or remove somebody else's file under a reused temp name.
 func (t *Output) checkTemp(name string, original os.FileInfo) error {
@@ -176,7 +176,7 @@ func (t *Output) checkTemp(name string, original os.FileInfo) error {
 	return nil
 }
 
-func (t *Output) publish(force bool, write func(io.WriteSeeker) error, input *fileSnapshot) (result error) {
+func (t *Output) publish(force bool, write func(io.WriteSeeker) error, input *fileSnapshot, progress Progress) (result error) {
 	if t.Exists() && !force {
 		return fmt.Errorf("输出文件已存在，未覆盖")
 	}
@@ -205,16 +205,31 @@ func (t *Output) publish(force bool, write func(io.WriteSeeker) error, input *fi
 		f.Close()
 		return fmt.Errorf("无法检查临时工作簿：%w", statErr)
 	}
-	if err := writeAndClose(f, write); err != nil {
+	expected := newTempWriter(f)
+	if err := writeAndClose(expected, write); err != nil {
 		return err
 	}
-	// Finish the potentially slow reads before the final path checks.
+	if progress != nil {
+		progress("正在核对文件内容…")
+	}
 	if input != nil && !input.unchanged() {
 		return errInputChanged
 	}
 	if t.Exists() && !t.old.unchanged() {
 		return errTargetChanged
 	}
+	if err := t.checkTemp(name, original); err != nil {
+		return err
+	}
+	temp, err := t.openForPublish(name)
+	if err != nil {
+		return fmt.Errorf("无法复核临时工作簿：%w", err)
+	}
+	defer temp.Close()
+	if err := expected.checkTempContent(temp, original); err != nil {
+		return err
+	}
+	// Finish all large reads before rechecking path identities.
 	if input != nil {
 		if current, err := os.Stat(input.file.Name()); err != nil || !input.matches(current) {
 			return errInputChanged
@@ -239,7 +254,7 @@ func (t *Output) publish(force bool, write func(io.WriteSeeker) error, input *fi
 	} else {
 		// --force cannot authorize an overwrite of a file that did not
 		// exist at inspection time. Publish without replacement.
-		moved, err = t.publishNew(name, original)
+		moved, err = t.publishNew(name, temp)
 	}
 	if err != nil {
 		return fmt.Errorf("发布失败，请检查目标是否已存在、被占用或不可写：%w", err)
@@ -247,16 +262,16 @@ func (t *Output) publish(force bool, write func(io.WriteSeeker) error, input *fi
 	return nil
 }
 
-func writeAndClose(f *os.File, write func(io.WriteSeeker) error) (result error) {
+func writeAndClose(w *tempWriter, write func(io.WriteSeeker) error) (result error) {
 	defer func() {
-		if err := f.Close(); err != nil {
+		if err := w.file.Close(); err != nil {
 			result = errors.Join(result, fmt.Errorf("关闭临时文件失败：%w", err))
 		}
 	}()
-	if err := write(f); err != nil {
+	if err := write(w); err != nil {
 		return fmt.Errorf("生成工作簿失败：%w", err)
 	}
-	if err := f.Sync(); err != nil {
+	if err := w.file.Sync(); err != nil {
 		return fmt.Errorf("刷新临时文件失败：%w", err)
 	}
 	return nil

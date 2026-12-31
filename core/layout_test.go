@@ -712,3 +712,44 @@ func TestSymbolPairBoundaries(t *testing.T) {
 		}
 	}
 }
+
+// Vary the number of segments and final word as well as the weight. A
+// near-boundary pair must fit without disabling wrapping for later pairs.
+func TestMixedWrapThresholds(t *testing.T) {
+	for _, tc := range []struct {
+		glyph         string
+		regular, bold int
+	}{
+		{"A", 64, 60}, {"X", 64, 64}, {"C", 60, 60}, {"I", 155, 155},
+		{"t", 155, 129}, {"f", 155, 129}, {"r", 130, 111}, {"i", 195, 155},
+		{"W", 45, 45}, {"α", 74, 70}, {"ω", 55, 51}, {"θ", 77, 80},
+		{"↑", 86, 86}, {"≢", 42, 42}, {"≔", 42, 40},
+	} {
+		for weight, limit := range []int{tc.regular, tc.bold} {
+			for _, n := range []int{limit, limit + 1} {
+				a, b := strings.Repeat(tc.glyph, n/2), strings.Repeat(tc.glyph, n-n/2)
+				txt := strings.Repeat(a+"-"+b+"-", 10) + "Z"
+				c := Cell{Across: 1, Down: 1, Text: txt, pixels: textPixels(txt),
+					images: []picture{{media: &media{w: 96, h: 232}}}}
+				s := Sheet{Columns: 1, Header: weight == 1, Rows: [][]Cell{{c}}, count: 1}
+				s.layout()
+				anchor := s.pictures[0].anchor
+				w := float64((anchor[5]-anchor[1])*colTwips(s.widths[0])) / (15 * 1024)
+				h := float64((anchor[7]-anchor[3])*s.heights[0]) / 256
+				full := math.Abs(w-96) <= 1 && math.Abs(h-232) <= 1
+				if full != (n == limit) {
+					t.Errorf("glyph %s, total %d, bold %t: %.2f × %.2f", tc.glyph, n, s.Header, w, h)
+				}
+			}
+		}
+	}
+	// A short opening pair does not determine how the rest of the cell fits.
+	c := Cell{Across: 1, Down: 1, Text: "A-A-" + strings.Repeat(strings.Repeat("A", 40)+"-", 21) + "END",
+		images: []picture{{media: &media{w: 96, h: 232}}}}
+	c.pixels = textPixels(c.Text)
+	s := Sheet{Columns: 1, Rows: [][]Cell{{c}}, count: 1}
+	s.layout()
+	if top := float64(s.pictures[0].anchor[3]*s.heights[0]) / 256; top < 21*16 {
+		t.Fatalf("long suffix only received %.2f px", top)
+	}
+}
