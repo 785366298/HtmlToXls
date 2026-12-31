@@ -69,6 +69,16 @@ func (s *State) Start() bool {
 	s.Line2 = "完成前请勿关闭窗口"
 	return true
 }
+
+// Cancelling the overwrite prompt restores the previous status while
+// keeping the job number reserved for any late notifications.
+func (s *State) Cancel(job uintptr, previous State) {
+	if s.Busy && job == s.Job {
+		*s = previous
+		s.Job = job
+	}
+}
+
 func (s *State) Finish(job uintptr, r core.Report, err error) {
 	if !s.Busy || job != s.Job {
 		return

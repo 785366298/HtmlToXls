@@ -23,7 +23,7 @@ func TestWideGlyphs(t *testing.T) {
 }
 
 func TestPrintTailWidths(t *testing.T) {
-	for _, r := range "ŴǄǇǊǱǢǼʤǶΜΨϢ⁘⁙⁓₪₨₼⋘⋙⨌ƜƢɯɰɱʣʥẀẂẄẆẈ℻⁗ԽախպლᐌᐒᐓᴂᴔⱮⱲⱳ⸎⸏ⓂᐫᐮᑃᓊᓜᓨᔞᔡᘵᘻᙜᲓ" {
+	for _, r := range "ŴǄǇǊǱǢǼʤǶΜΨϢ⁘⁙⁓₪₨₼⋘⋙⨌ƜƢɯɰɱʣʥẀẂẄẆẈ℻⁗ԽախպლᐌᐒᐓᴂᴔⱮⱲⱳ⸎⸏ⓂᐫᐮᑃᓊᓜᓨᔞᔡᘵᘻᙜᲓȸ" {
 		for _, n := range []int{30, 41, 42, 45} {
 			for _, role := range []string{"td", "th"} {
 				label := "FAKE-" + strings.Repeat(string(r), n) + "-END"
@@ -538,6 +538,9 @@ func TestFallbackBreaks(t *testing.T) {
 		lines      int
 	}{
 		{"æ", "/", 23, false, 10},
+		{"⑩", " ", 24, false, 10}, {"⑩", " ", 25, true, 10},
+		{"⑪", " ", 24, false, 18}, {"⑪", " ", 25, true, 18},
+		{"⑲", " ", 24, false, 18}, {"⑳", " ", 25, true, 18},
 		{"æ", "-", 24, false, 10}, {"æ", " ", 24, false, 10},
 		{"μ", " ", 38, false, 18}, {"μ", " ", 37, false, 10},
 		{"ⵋ", " ", 27, false, 18}, {"ⵋ", " ", 25, true, 18},
@@ -552,6 +555,26 @@ func TestFallbackBreaks(t *testing.T) {
 		c := Cell{Text: text, pixels: textPixels(text)}
 		if got := wrappedLines(&c, 582, tc.head); got != tc.lines {
 			t.Errorf("%+v: got %d lines", tc, got)
+		}
+	}
+}
+
+func TestDigraphBreaks(t *testing.T) {
+	for _, head := range []bool{false, true} {
+		for _, n := range []int{24, 26} {
+			for _, sep := range []string{" ", "/", "-"} {
+				for _, runs := range []int{18, 40} {
+					a, b := strings.Repeat("ȸ", n), strings.Repeat("ȸ", n+1)
+					c := Cell{Text: strings.Repeat(a+sep+b+sep, runs/2-1) + a + sep + "N" + b + "-END"}
+					want := runs
+					if !head && n == 24 && sep == " " {
+						want = runs/2 + 1
+					}
+					if got := wrappedLines(&c, 582, head); got != want {
+						t.Errorf("bold=%t length=%d sep=%q runs=%d: %d lines, want %d", head, n, sep, runs, got, want)
+					}
+				}
+			}
 		}
 	}
 }
@@ -587,6 +610,10 @@ func TestPanelWrapBoundaries(t *testing.T) {
 		full  bool
 	}{
 		{"–", 39, true}, {"–", 40, false}, {"–", 41, false},
+		{"∂", 31, true}, {"∂", 33, true}, {"≈", 30, true}, {"≈", 32, true},
+		{"∃", 31, true}, {"∃", 33, true}, {"№", 19, true}, {"№", 21, true},
+		{"ǽ", 23, true}, {"ǽ", 25, false}, {"∇", 30, true}, {"∇", 32, true},
+		{"ȸ", 24, true}, {"ȸ", 25, false}, {"①", 24, true}, {"⑪", 24, false},
 		{"ω", 27, true}, {"ω", 28, false}, {"μ", 37, true}, {"μ", 38, false},
 		{"%", 25, true}, {"!", 79, true}, {"|", 81, true}, {"[", 63, true},
 		{"@", 21, true}, {"@", 22, false}, {"®", 29, true}, {"®", 30, false},

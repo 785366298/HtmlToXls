@@ -6,6 +6,27 @@ import (
 	"testing"
 )
 
+func TestCancelOverwrite(t *testing.T) {
+	var s State
+	s.Select("FAKE.html")
+	s.Fail("FAKE previous status")
+	previous := s
+	if !s.Start() {
+		t.Fatal(s)
+	}
+	id := s.Job
+	s.Cancel(id, previous)
+	previous.Job = id
+	if s != previous || !s.Start() || s.Job == id {
+		t.Fatal(s)
+	}
+	current := s
+	s.Cancel(id, previous)
+	if s != current {
+		t.Fatal("late cancellation changed the new job")
+	}
+}
+
 func TestTransitions(t *testing.T) {
 	var s State
 	s.Reset()

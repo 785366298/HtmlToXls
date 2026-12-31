@@ -106,6 +106,20 @@ func exifFieldOK(parent, tag uint16, typ, count int, value []byte, order binary.
 		}
 	case 0x8769: // Exif
 		switch tag {
+		case 0x8827: // PhotographicSensitivity can contain multiple SHORTs.
+			return typ == 3
+		case 0x9010, 0x9011, 0x9012: // OffsetTime, Original, Digitized, including NUL.
+			return typ == 2 && count == 7
+		case 0x9214: // SubjectArea: point, circle or rectangle.
+			return typ == 3 && count >= 2 && count <= 4
+		case 0x9286: // UserComment starts with an eight-byte character code.
+			return typ == 7 && count >= 8
+		case 0x9290, 0x9291, 0x9292: // SubSecTime, Original, Digitized.
+			return typ == 2
+		case 0xa214: // SubjectLocation: X and Y.
+			return typ == 3 && count == 2
+		case 0xa420: // ImageUniqueID, including NUL.
+			return typ == 2 && count == 33
 		case 0x8830, 0xa217, 0xa401: // SensitivityType, SensingMethod, CustomRendered.
 			return typ == 3 && count == 1
 		case 0x8831, 0x8832, 0x8833, 0x8834, 0x8835: // ISO speed and recommended exposure.
@@ -378,6 +392,18 @@ func iccDirectoryOK(d []byte) bool {
 		offset, size := int(be.Uint32(d[pos+4:])), int(be.Uint32(d[pos+8:]))
 		if offset < end || offset%4 != 0 || size < 8 || offset > len(d)-size {
 			return false
+		}
+		// Use the declared extent, even when other tags share this offset.
+		// XYZType stores complete triples of signed 16.16 coordinates.
+		xyz := string(d[offset:offset+4]) == "XYZ "
+		if xyz && (size < 20 || (size-8)%12 != 0 || be.Uint32(d[offset+4:]) != 0) {
+			return false
+		}
+		switch string(d[pos : pos+4]) {
+		case "rXYZ", "gXYZ", "bXYZ":
+			if !xyz || size != 20 {
+				return false
+			}
 		}
 	}
 	return true

@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	title   = "HtmlToXls v2.0.12"
+	title   = "HtmlToXls v2.0.13"
 	inputID = 101 + iota
 	outputID
 	openID
@@ -29,10 +29,12 @@ var (
 )
 
 type update struct {
-	job    uintptr
-	phase  string
-	report core.Report
-	err    error
+	job       uintptr
+	phase     string
+	report    core.Report
+	err       error
+	confirm   chan bool
+	cancelled *ui.State
 }
 
 var events = make(chan update, 8)
@@ -54,47 +56,57 @@ func choose(path string) {
 	refresh()
 }
 func begin() {
-	if !app.CanStart() {
-		return
-	}
-	target, err := core.PrepareOutput(app.Output)
-	if err != nil {
-		app.Fail(err.Error())
-		refresh()
-		return
-	}
-	if target.Exists() && win(user, "MessageBoxW", hwnd, uintptr(unsafe.Pointer(str("输出文件已存在，确定覆盖？\n"+app.Output))), uintptr(unsafe.Pointer(str(title))), 0x134) != 6 {
-		target.Close()
-		return
-	}
+	previous := app
 	if !app.Start() {
-		target.Close()
 		refresh()
 		return
 	}
+	app.Line1 = "正在检查输出文件…"
 	refresh()
 	if win(user, "SetTimer", hwnd, 1, 150, 0) == 0 {
-		target.Close()
 		app.Finish(app.Job, core.Report{}, os.ErrInvalid)
 		refresh()
 		return
 	}
-	go func(h, id uintptr, in string) {
-		defer target.Close()
+	go func(h, id uintptr) {
 		send := func(u update) { events <- u; post.Call(h, updateMessage, id, 0) }
-		report, err := target.Convert(in, target.Exists(), func(phase string) { send(update{job: id, phase: phase}) })
+		// Reading the old workbook may be slow. Keep the same snapshot
+		// across the prompt, but only show the dialog on the UI thread.
+		target, err := core.PrepareOutput(previous.Output)
+		if err != nil {
+			send(update{job: id, err: err})
+			return
+		}
+		if target.Exists() {
+			reply := make(chan bool, 1)
+			send(update{job: id, confirm: reply})
+			if !<-reply {
+				target.Close()
+				send(update{job: id, cancelled: &previous})
+				return
+			}
+		}
+		report, err := target.Convert(previous.Input, target.Exists(), func(phase string) { send(update{job: id, phase: phase}) })
+		target.Close()
 		send(update{job: id, report: report, err: err})
-	}(hwnd, app.Job, app.Input)
+	}(hwnd, app.Job)
 }
 func poll() {
 	for {
 		select {
 		case ev := <-events:
-			if app.Busy && app.Job == ev.job {
+			current := app.Busy && app.Job == ev.job
+			if ev.confirm != nil {
+				ev.confirm <- current && win(user, "MessageBoxW", hwnd, uintptr(unsafe.Pointer(str("输出文件已存在，确定覆盖？\n"+app.Output))), uintptr(unsafe.Pointer(str(title))), 0x134) == 6
+			} else if current {
 				if ev.phase != "" {
 					app.Line1 = ev.phase
 				} else {
-					app.Finish(ev.job, ev.report, ev.err)
+					if ev.cancelled != nil {
+						app.Cancel(ev.job, *ev.cancelled)
+					} else {
+						app.Finish(ev.job, ev.report, ev.err)
+					}
 					win(user, "KillTimer", hwnd, 1)
 				}
 				refresh()

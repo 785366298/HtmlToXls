@@ -195,3 +195,73 @@ func TestReplacedTemporaryFile(t *testing.T) {
 		checkFile(t, name, "FAKE-other")
 	}
 }
+
+// An equal-length rewrite can also have exactly the old timestamp, for
+// example when the filesystem records only whole seconds.
+func TestInPlaceEdits(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		editInput, existing bool
+		stage               int
+	}{
+		{"confirmation", false, true, 0},
+		{"old-before-read", false, true, 1},
+		{"old-after-read", false, true, 2},
+		{"old-before-write", false, true, 3},
+		{"input-new", true, false, 2},
+		{"input-overwrite", true, true, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			input, output := filepath.Join(dir, "FAKE.html"), filepath.Join(dir, "FAKE.xls")
+			html, old := tableOf("FAKE-AAA"), "FAKE-old"
+			requireOK(t, os.WriteFile(input, []byte(html), 0600))
+			if tc.existing {
+				requireOK(t, os.WriteFile(output, []byte(old), 0600))
+			}
+			target, err := PrepareOutput(output)
+			requireOK(t, err)
+			defer target.Close()
+			want := errTargetChanged
+			change := func() {
+				path, value := output, "FAKE-new"
+				if tc.editInput {
+					path, value = input, tableOf("FAKE-BBB")
+					html = value
+					want = errInputChanged
+				} else {
+					old = value
+				}
+				before, err := os.Stat(path)
+				requireOK(t, err)
+				requireOK(t, os.WriteFile(path, []byte(value), 0600))
+				requireOK(t, os.Chtimes(path, before.ModTime(), before.ModTime()))
+				after, err := os.Stat(path)
+				requireOK(t, err)
+				if !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+					t.Fatal("test did not preserve file identity, length and timestamp")
+				}
+			}
+			stage := 0
+			if tc.stage == 0 {
+				change()
+			}
+			report, err := target.Convert(input, tc.existing, func(string) {
+				stage++
+				if stage == tc.stage {
+					change()
+				}
+			})
+			if !errors.Is(err, want) || report != (Report{}) {
+				t.Fatalf("unexpected result: %+v, %v", report, err)
+			}
+			checkFile(t, input, html)
+			if tc.existing {
+				checkFile(t, output, old)
+			} else if _, err := os.Stat(output); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unexpected target: %v", err)
+			}
+			noTemps(t, dir)
+		})
+	}
+}

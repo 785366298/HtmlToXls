@@ -259,7 +259,7 @@ extended.extend("FAKE-"+g*41 for g in "ᐫᐮᑃᓊᓜᓨᔞᔡᘵᘻᙜᲓḿ�
 extended.extend("FAKE-"+g*42 for g in "ᢻᢼᣀᣂᣆᣋᣌᣍᣏᣐႠႣႧႫႭႰႳႴᎤᎲᎺᏊᏪᏬ֍֎ᐫᐮᲓᵯ中A")
 # Keep all 25 audit glyphs in both weights, reusing existing controls.
 for glyph in ("⳪⳼ⴱⴲⴼⵀⵁⵋⵔⵕⵙⵚ⸭ᢻᐮᣆᎺ֍Ⴇ⸎ⱮᲓᙱ中A"
-              "ƕƯȹϣฌໜ༄࿐ሔመሜሠኈኰጠᎈᚃᚎᚘæμ"):
+              "ƕƯȸȹϣฌໜ༄࿐ሔመሜሠኈኰጠᎈᚃᚎᚘæμ"):
     prefix = "FAKE-"+glyph*42
     if prefix not in extended:
         extended.append(prefix)
@@ -452,6 +452,11 @@ for chars, lo, hi in [
         for n in range(lo,hi+1):
             labels.append(((g*n+" ")*23+"N"+g*(n-5)+"-END", 232, 1))
 assert len(labels)-before == 113
+for g, lengths in [("∂",[31,33]), ("≈",[30,32]), ("∃",[31,33]),
+                   ("№",[19,21]), ("ǽ",[23]), ("∇",[30,32])]:
+    for n in lengths:
+        labels.append(((g*n+" ")*23+"N"+g*(n-5)+"-END", 232, 1))
+assert len(labels)-before == 113+11
 
 # Compare the last letter change at the same font, weight and break
 # boundary on a plain row, above a picture, and across two rows.
@@ -467,6 +472,7 @@ for g, n, m, sep in [
         word_pairs.append(len(labels)+1)
         labels.extend((prefix+letter+g*m+"-END",h,down) for letter in "NH")
 assert len(labels)-fallback_start == 2*30
+previous_pairs = len(word_pairs)
 for bold in (False, True):
     if bold:
         head_start = len(labels)
@@ -478,12 +484,31 @@ for bold in (False, True):
                  ("ᣆ",21," "), ("Ꮊ",24," "),
                  ("æ",24,"/"), ("μ",38," "), ("æ",23,"/"), ("μ",37," "),
                  ("æ",24,"-"), ("μ",38,"-"), ("æ",24," "), ("μ",38,"/"), ("ⵋ",27," ")]
+    # All twenty circled numbers, including the font change after ⑩.
+    length = 25 if bold else 24
+    for code in range(0x2460, 0x2474):
+        g = chr(code)
+        word_pairs.append(len(labels)+1)
+        labels.extend(((g*length+" ")*17+letter+g*length+"-END",0,1) for letter in "NH")
+    # Keep the original N/H tests for the three separators. Exercise
+    # both ends of the wider circled range as well as ⑲.
+    for sep in " /-":
+        n = length - int(sep == "/" or not bold and sep == "-")
+        boundaries = [(g,n,length) for g in "⑪⑲⑳"] + [("ȸ",24,25)]
+        if not bold:
+            boundaries.append(("ȸ",26,27))
+        for g, n, m in boundaries:
+            for runs,h,down in [(18,0,1), (18,96,1), (40,0,2)]:
+                prefix = (g*n+sep+g*m+sep)*(runs//2-1)+g*n+sep
+                word_pairs.append(len(labels)+1)
+                labels.extend((prefix+letter+g*m+"-END",h,down) for letter in "NH")
     for g,n,sep in cases:
         for runs,h,down in [(18,0,1), (18,96,1), (40,0,2)]:
             last = g*(n*3//2 if h and bold else n)
             word_pairs.append(len(labels)+1)
             labels.extend(((g*n+sep)*(runs-1)+letter+last+"-END",h,down) for letter in "NH")
-assert len(labels)-fallback_start == 2*(30+39+42-6)
+assert len(word_pairs)-previous_pairs == (39+42-6) + 40 + 9*9
+assert len(labels)-fallback_start == 2*(30+39+42-6+40+9*9)
 
 # Bold last-word changes must be visible on plain, illustrated and merged rows.
 for g,n,sep in [("r",58," "), ("i",87,"-"), ("f",69,"/"), ("l",87," "), ("fill",19," ")]:

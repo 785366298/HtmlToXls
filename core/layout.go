@@ -108,7 +108,7 @@ func glyphPixels(r rune) int {
 	case unicode.Is(unicode.Tibetan, r) || unicode.Is(unicode.Ogham, r):
 		return 22
 	case unicode.Is(unicode.Ethiopic, r) || unicode.Is(unicode.Lao, r) ||
-		unicode.Is(unicode.Thai, r) || strings.ContainsRune("ƕƯȹϣ", r):
+		unicode.Is(unicode.Thai, r) || strings.ContainsRune("ƕƯȸȹϣ", r):
 		return 16
 	case r > 127 || unicode.IsUpper(r):
 		return 10
@@ -164,8 +164,16 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		return 520, 0
 	case '+', '=', '~', '<', '>', '×':
 		return 778, 0
-	case '≠', '±', '÷', '≤', '≥', '√':
+	case '≠', '±', '÷', '≤', '≥', '√', '≈':
 		return 732, 0
+	case '∂':
+		return 655, 0
+	case '∃':
+		return weight(837, 901), 0
+	case '∇':
+		return weight(889, 930), 0
+	case '№':
+		return weight(1430, 1486), 0
 	case 'i', 'j', 'l':
 		return weight(294, 370), 0
 	case 'A', 'B', 'K', 'Å', 'Á', 'À', 'Â', 'Ã', 'Ä', 'Δ', 'В':
@@ -184,8 +192,12 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		return 1100, 0
 	case 'm', 'ḿ', 'ṁ', 'ṃ', 'ᵯ':
 		return weight(1100, 1190), 0
-	case 'æ', '%':
+	case 'æ', 'ǽ', '%':
 		return 1186, 0
+	case 'ȸ', 'ȹ':
+		// At 582 px a 24+25 pair fits in regular with a space,
+		// but not with the two retained hyphens or slashes.
+		return weight(1179, 1271), 0
 	case '@':
 		return weight(1354, 1301), 0
 	case '|':
@@ -320,8 +332,11 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		advance, flowAdjustment = 1220, 80
 	case r == 'Ю':
 		advance = 1340
-	case r >= '①' && r <= '⑳':
+	case r >= '①' && r <= '⑩':
 		return weight(1199, 1132), 0
+	case r >= '⑪' && r <= '⑳':
+		// These use a full-em fallback in both weights.
+		return 1334, 0
 	case r >= 0x2208 && r <= 0x220d:
 		advance, flowAdjustment = 1155, 45
 	case r >= 0x2295 && r <= 0x229f || strings.ContainsRune("↤↦⇄⇆⇌", r):
@@ -412,7 +427,10 @@ func wrappedLines(c *Cell, width int, head bool) int {
 				place(word[start:i], gap, 0)
 				start, gap = i, 0
 			}
-			if han || r == '-' || r == '/' || r == '‐' || r == '–' || r == '—' {
+			// Calc can wrap between repeated numero signs, even when
+			// the next whole run would not fit in the remaining space.
+			numeroBreak := r == '№' && strings.HasPrefix(word[i+len("№"):], "№")
+			if han || numeroBreak || r == '-' || r == '/' || r == '‐' || r == '–' || r == '—' {
 				end := i + utf8.RuneLen(r)
 				// A run of en dashes stays together at a space boundary.
 				if r == '–' && strings.HasPrefix(word[end:], "–") {

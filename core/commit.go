@@ -2,6 +2,7 @@ package core
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -10,15 +11,56 @@ import (
 	"runtime"
 )
 
+// Keep the handle open so a replacement cannot reuse the identity.
+// Equal length and timestamp alone do not rule out an in-place edit.
+type fileSnapshot struct {
+	file *os.File
+	info os.FileInfo
+	sum  [sha256.Size]byte
+}
+
+func (s *fileSnapshot) matches(info os.FileInfo) bool {
+	return os.SameFile(s.info, info) && s.info.Size() == info.Size() && s.info.ModTime().Equal(info.ModTime())
+}
+
+// Bound the read even if another process keeps appending. On the first
+// input pass, hash exactly the bytes sent to the HTML parser.
+func (s *fileSnapshot) digest(dst io.Writer) ([sha256.Size]byte, error) {
+	var sum [sha256.Size]byte
+	h := sha256.New()
+	var w io.Writer = h
+	if dst != nil {
+		w = io.MultiWriter(dst, h)
+	}
+	size := s.info.Size()
+	n, err := io.Copy(w, io.NewSectionReader(s.file, 0, size))
+	if err != nil {
+		return sum, err
+	}
+	now, err := s.file.Stat()
+	if err != nil {
+		return sum, err
+	}
+	if n != size || !s.matches(now) {
+		return sum, errors.New("读取期间文件已改变")
+	}
+	h.Sum(sum[:0])
+	return sum, nil
+}
+
+func (s *fileSnapshot) unchanged() bool {
+	sum, err := s.digest(nil)
+	return err == nil && sum == s.sum
+}
+
 // Output binds an overwrite decision to the directory and file inspected
 // before the GUI prompt (or before the CLI starts reading). All changes are
 // made relative to root, never by resolving the user-supplied path again.
 type Output struct {
-	root     *os.Root
-	dir      os.FileInfo
-	name     string
-	old      *os.File
-	original os.FileInfo
+	root *os.Root
+	dir  os.FileInfo
+	name string
+	old  fileSnapshot
 }
 
 // PrepareOutput returns a single-use destination. The caller must Close it.
@@ -66,25 +108,29 @@ func (t *Output) inspect() error {
 	if !dest.Mode().IsRegular() {
 		return fmt.Errorf("目标不是普通文件")
 	}
-	// Pin the old file so unlink/recreate cannot recycle its identity.
-	t.old, err = t.root.Open(t.name)
+	t.old.file, err = t.root.Open(t.name)
 	if err != nil {
 		return fmt.Errorf("无法检查已有目标：%w", err)
 	}
-	t.original, err = t.old.Stat()
-	if err != nil || !os.SameFile(dest, t.original) {
+	t.old.info, err = t.old.file.Stat()
+	if err != nil || !t.old.matches(dest) {
 		return errTargetChanged
+	}
+	t.old.sum, err = t.old.digest(nil)
+	if err != nil {
+		return fmt.Errorf("无法核对已有目标：%w", err)
 	}
 	return nil
 }
 
 var errTargetChanged = errors.New("输出目录或目标已改变，请重新确认")
+var errInputChanged = errors.New("输入文件已改变，请重新转换")
 
-func (t *Output) Exists() bool { return t.original != nil }
+func (t *Output) Exists() bool { return t.old.info != nil }
 
 func (t *Output) Close() {
-	if t.old != nil {
-		t.old.Close()
+	if t.old.file != nil {
+		t.old.file.Close()
 	}
 	t.root.Close()
 }
@@ -109,7 +155,7 @@ func (t *Output) checkDestination() error {
 	}
 	if t.Exists() {
 		dest, err := t.root.Lstat(t.name)
-		if err != nil || !os.SameFile(t.original, dest) {
+		if err != nil || !t.old.matches(dest) {
 			return errTargetChanged
 		}
 	}
@@ -130,7 +176,7 @@ func (t *Output) checkTemp(name string, original os.FileInfo) error {
 	return nil
 }
 
-func (t *Output) publish(force bool, write func(io.WriteSeeker) error) (result error) {
+func (t *Output) publish(force bool, write func(io.WriteSeeker) error, input *fileSnapshot) (result error) {
 	if t.Exists() && !force {
 		return fmt.Errorf("输出文件已存在，未覆盖")
 	}
@@ -162,6 +208,18 @@ func (t *Output) publish(force bool, write func(io.WriteSeeker) error) (result e
 	if err := writeAndClose(f, write); err != nil {
 		return err
 	}
+	// Finish the potentially slow reads before the final path checks.
+	if input != nil && !input.unchanged() {
+		return errInputChanged
+	}
+	if t.Exists() && !t.old.unchanged() {
+		return errTargetChanged
+	}
+	if input != nil {
+		if current, err := os.Stat(input.file.Name()); err != nil || !input.matches(current) {
+			return errInputChanged
+		}
+	}
 	if err := t.checkTemp(name, original); err != nil {
 		return err
 	}
@@ -171,10 +229,10 @@ func (t *Output) publish(force bool, write func(io.WriteSeeker) error) (result e
 	if t.Exists() {
 		// Older Windows filesystems need the previous handle closed to rename.
 		if runtime.GOOS == "windows" {
-			if err := t.old.Close(); err != nil {
+			if err := t.old.file.Close(); err != nil {
 				return err
 			}
-			t.old = nil
+			t.old.file = nil
 		}
 		err = t.root.Rename(name, t.name)
 		moved = err == nil

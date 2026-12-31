@@ -27,7 +27,7 @@ func publish(path string, force bool, write func(io.WriteSeeker) error) error {
 		return err
 	}
 	defer t.Close()
-	return t.publish(force, write)
+	return t.publish(force, write, nil)
 }
 
 func malformed() []string {
@@ -266,6 +266,19 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 		check(name, "iCCP", compressed.Bytes(), good)
 	}
 	icc("shared ICC values", len(profile), true)
+	for i, name := range []string{"rXYZ", "gXYZ", "bXYZ"} {
+		pos := 132 + i*12
+		copy(profile[pos:], name)
+		for _, size := range []uint32{4, 8, 12, 16, 19, 20} {
+			// The complete shared payload is still there. Each label's
+			// own declared size must include all three coordinates.
+			be.PutUint32(profile[pos+8:], size)
+			icc(fmt.Sprintf("%s size %d", name, size), len(profile), size == 20)
+		}
+	}
+	copy(profile[264:], "FAKE")
+	icc("wrong colorant payload type", len(profile), false)
+	copy(profile[264:], "XYZ ")
 	for _, n := range []int{128, 132, 263, 264, 283} {
 		icc(fmt.Sprintf("ICC cut at %d", n), n, false)
 	}
@@ -378,6 +391,42 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 			return append(d, bytes.Join(values, nil)...)
 		}
 		zero := make([]byte, 8)
+		// One Exif child entry, with longer values after both directories.
+		field := func(tag, typ uint16, n uint32, data []byte) []byte {
+			v := entry(tag, typ, n, data, 0)
+			if len(data) > 4 {
+				order.PutUint32(v[18:], 44)
+				v = append(v, data...)
+			}
+			return child(v)
+		}
+		for tag := uint16(0x9010); tag <= 0x9012; tag++ {
+			check("offset", "eXIf", field(tag, 2, 7, []byte("+01:00\x00")), true)
+			check("short offset", "eXIf", field(tag, 2, 4, []byte("+01\x00")), false)
+			check("offset type", "eXIf", child(short(tag, 1)), false)
+			check("offset outside Exif", "eXIf", short(tag, 1), true)
+		}
+		for tag := uint16(0x9290); tag <= 0x9292; tag++ {
+			check("subsecond", "eXIf", field(tag, 2, 4, []byte("123\x00")), true)
+			check("subsecond type", "eXIf", child(short(tag, 123)), false)
+		}
+		for _, tag := range []uint16{0x9214, 0xa214} {
+			for n := uint32(1); n <= 5; n++ {
+				good := n == 2 || tag == 0x9214 && (n == 3 || n == 4)
+				check("subject count", "eXIf", field(tag, 3, n, bytes.Repeat(pair[:2], int(n))), good)
+			}
+			check("subject type", "eXIf", field(tag, 4, 2, res), false)
+		}
+		uid := []byte(strings.Repeat("1234", 8) + "\x00")
+		check("unique ID", "eXIf", field(0xa420, 2, 33, uid), true)
+		check("unique ID count", "eXIf", field(0xa420, 2, 5, uid[28:]), false)
+		check("unique ID type", "eXIf", child(short(0xa420, 1)), false)
+		check("user comment", "eXIf", field(0x9286, 7, 12, []byte("ASCII\x00\x00\x00FAKE")), true)
+		check("short comment", "eXIf", field(0x9286, 7, 7, zero[:7]), false)
+		check("comment type", "eXIf", field(0x9286, 2, 9, []byte("FAKE1234\x00")), false)
+		check("sensitivity", "eXIf", child(short(0x8827, 100)), true)
+		check("sensitivity list", "eXIf", field(0x8827, 3, 2, pair), true)
+		check("sensitivity type", "eXIf", child(ascii(0x8827)), false)
 		for _, tag := range []uint16{0x9102, 0x9201, 0x9202, 0x9203, 0x9204, 0x9205, 0x9206,
 			0xa20b, 0xa20e, 0xa20f, 0xa215, 0xa404} {
 			name := fmt.Sprintf("%v Exif 0x%04x", order, tag)

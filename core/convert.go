@@ -2,7 +2,6 @@ package core
 
 import (
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -49,11 +48,12 @@ func (t *Output) Convert(input string, force bool, progress Progress) (Report, e
 	}
 	defer inputFile.Close()
 	opened, e := inputFile.Stat()
-	if e != nil || !os.SameFile(src, opened) {
-		return report, fmt.Errorf("输入文件已改变")
+	source := fileSnapshot{file: inputFile, info: opened}
+	if e != nil || !source.matches(src) {
+		return report, errInputChanged
 	}
 	if t.Exists() {
-		if os.SameFile(opened, t.original) {
+		if os.SameFile(opened, t.old.info) {
 			return report, fmt.Errorf("输入与输出不能是同一文件")
 		}
 		if !force {
@@ -63,9 +63,9 @@ func (t *Output) Convert(input string, force bool, progress Progress) (Report, e
 	phase("正在读取 HTML…")
 	var data strings.Builder
 	data.Grow(int(min(opened.Size(), 256<<20)))
-	_, e = io.Copy(&data, inputFile)
+	source.sum, e = source.digest(&data)
 	if e != nil {
-		return report, fmt.Errorf("读取 HTML 失败")
+		return report, fmt.Errorf("读取 HTML 失败：%w", e)
 	}
 	phase("正在解析表格和图片…")
 	b, e := Parse(data.String())
@@ -73,15 +73,7 @@ func (t *Output) Convert(input string, force bool, progress Progress) (Report, e
 		return report, e
 	}
 	phase("正在生成 Excel 工作簿…")
-	e = t.publish(force, func(w io.WriteSeeker) error {
-		if err := b.Write(w); err != nil {
-			return err
-		}
-		if current, err := os.Stat(input); err != nil || !os.SameFile(opened, current) {
-			return fmt.Errorf("输入文件已改变")
-		}
-		return nil
-	})
+	e = t.publish(force, b.Write, &source)
 	if e != nil {
 		return report, e
 	}
