@@ -150,9 +150,10 @@ func exifFieldOK(parent, tag uint16, typ, count int, value []byte, order binary.
 		switch tag {
 		case 0x8827: // PhotographicSensitivity can contain multiple SHORTs.
 			return typ == 3
-		case 0x8828, 0x927c, 0xa20c, 0xa302, 0xa40b:
-			// OECF, MakerNote, SpatialFrequencyResponse, CFAPattern and
-			// DeviceSettingDescription are variable-length UNDEFINED data.
+		case 0x8828, 0x927c, 0xa20c, 0xa302, 0xa40b, 0xa462:
+			// OECF, MakerNote, SpatialFrequencyResponse, CFAPattern,
+			// DeviceSettingDescription and SourceExposureTimesOfCompositeImage
+			// are variable-length UNDEFINED data.
 			return typ == 7
 		case 0x9010, 0x9011, 0x9012: // OffsetTime, Original, Digitized, including NUL.
 			return typ == 2 && count == 7 && exifOffsetOK(string(value[:6]))
@@ -160,7 +161,7 @@ func exifFieldOK(parent, tag uint16, typ, count int, value []byte, order binary.
 			return typ == 3 && count >= 2 && count <= 4
 		case 0x9286: // UserComment starts with an eight-byte character code.
 			return typ == 7 && exifCommentOK(value)
-		case 0xa214: // SubjectLocation: X and Y.
+		case 0xa214, 0xa461: // SubjectLocation, SourceImageNumberOfCompositeImage.
 			return typ == 3 && count == 2
 		case 0xa420: // ImageUniqueID, including NUL.
 			if typ != 2 || count != 33 {
@@ -169,7 +170,7 @@ func exifFieldOK(parent, tag uint16, typ, count int, value []byte, order binary.
 			var id [16]byte
 			_, err := hex.Decode(id[:], value[:32])
 			return err == nil
-		case 0x8830, 0xa217, 0xa401: // SensitivityType, SensingMethod, CustomRendered.
+		case 0x8830, 0xa217, 0xa401, 0xa460: // SensitivityType, SensingMethod, CustomRendered, CompositeImage.
 			return typ == 3 && count == 1
 		case 0x8831, 0x8832, 0x8833, 0x8834, 0x8835: // ISO speed and recommended exposure.
 			return typ == 4 && count == 1
@@ -461,11 +462,45 @@ func iccCurveOK(d []byte) bool {
 	return false
 }
 
+// Each mluc record points to UTF-16BE bytes relative to the start of
+// this tag. Strings can be shared and need not follow record order.
+func iccLocalizedOK(d []byte) bool {
+	if len(d) < 16 || be.Uint32(d[4:]) != 0 || be.Uint32(d[12:]) != 12 {
+		return false
+	}
+	end := 16 + 12*uint64(be.Uint32(d[8:]))
+	if end > uint64(len(d)) {
+		return false
+	}
+	for pos := 16; pos < int(end); pos += 12 {
+		length := uint64(be.Uint32(d[pos+4:]))
+		offset := uint64(be.Uint32(d[pos+8:]))
+		if length%2 != 0 || offset < end || offset+length > uint64(len(d)) {
+			return false
+		}
+	}
+	return true
+}
+
 // An ICC header is followed by the tag count and 12-byte directory
 // entries. Tags may share a payload, but each needs its own valid range
 // including the type signature and reserved bytes.
-func iccDirectoryOK(d []byte) bool {
+func iccDirectoryOK(d []byte, color int) bool {
 	if len(d) < 132 || int(be.Uint32(d)) != len(d) || string(d[36:40]) != "acsp" {
+		return false
+	}
+	// PNG alpha is independent of the color profile. Palette entries are RGB.
+	space := string(d[16:20])
+	switch color {
+	case 0, 4:
+		if space != "GRAY" {
+			return false
+		}
+	case 2, 3, 6:
+		if space != "RGB " {
+			return false
+		}
+	default:
 		return false
 	}
 	count := int(be.Uint32(d[128:]))
@@ -473,24 +508,60 @@ func iccDirectoryOK(d []byte) bool {
 		return false
 	}
 	end := 132 + count*12
+	seen := make(map[uint32]bool)
+	textSizes := make(map[int]int)
+	textBudget := len(d) - end
 	for pos := 132; pos < end; pos += 12 {
+		sig := be.Uint32(d[pos:])
+		if seen[sig] {
+			return false
+		}
+		seen[sig] = true
 		offset, size := int(be.Uint32(d[pos+4:])), int(be.Uint32(d[pos+8:]))
 		if offset < end || offset%4 != 0 || size < 8 || offset > len(d)-size {
 			return false
 		}
 		// Use the declared extent, even when other tags share this offset.
-		// XYZType stores complete triples of signed 16.16 coordinates.
-		xyz := string(d[offset:offset+4]) == "XYZ "
-		if xyz && (size < 20 || (size-8)%12 != 0 || be.Uint32(d[offset+4:]) != 0) {
-			return false
+		value := d[offset : offset+size]
+		kind := string(value[:4])
+		switch kind {
+		case "XYZ ": // Complete triples of signed 16.16 coordinates.
+			if size < 20 || (size-8)%12 != 0 || be.Uint32(value[4:]) != 0 {
+				return false
+			}
+		case "mluc": // Older desc and cprt tags can use other text types.
+			// Scan a shared record table once. Bound work on overlapping tags.
+			if previous, ok := textSizes[offset]; ok {
+				if previous != size {
+					return false
+				}
+			} else {
+				textBudget -= size
+				if textBudget < 0 || !iccLocalizedOK(value) {
+					return false
+				}
+				textSizes[offset] = size
+			}
 		}
 		switch string(d[pos : pos+4]) {
 		case "rXYZ", "gXYZ", "bXYZ":
-			if !xyz || size != 20 {
+			if kind != "XYZ " || size != 20 {
 				return false
 			}
 		case "rTRC", "gTRC", "bTRC", "kTRC":
-			if !iccCurveOK(d[offset : offset+size]) {
+			if !iccCurveOK(value) {
+				return false
+			}
+		case "chad": // 3 x 3 chromatic adaptation matrix.
+			if kind != "sf32" || size != 8+9*4 || be.Uint32(value[4:]) != 0 {
+				return false
+			}
+		case "chrm": // One pair of chromaticity coordinates per channel.
+			if kind != "chrm" || size < 12 || be.Uint32(value[4:]) != 0 {
+				return false
+			}
+			channels := int(be.Uint16(value[8:]))
+			if channels == 0 || size != 12+channels*8 {
 				return false
 			}
 		}
@@ -702,7 +773,7 @@ func checkPNG(d []byte) bool {
 				budget -= len(rest)
 			}
 			if name == "iCCP" {
-				if !iccDirectoryOK(rest) {
+				if !iccDirectoryOK(rest, color) {
 					return false
 				}
 			} else if bytes.IndexByte(rest, 0) >= 0 || name == "iTXt" && !utf8.Valid(rest) {

@@ -2,7 +2,6 @@ package core
 
 import (
 	"bytes"
-	"compress/zlib"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
@@ -242,6 +241,24 @@ func chunk(kind string, b []byte) []byte {
 	return be.AppendUint32(d, crc32.ChecksumIEEE(d[4:]))
 }
 
+func checkPNGChunks(t *testing.T, name string, p, data []byte, good bool) {
+	t.Helper()
+	raw := bytes.Join([][]byte{p[:33], data, p[33:]}, nil)
+	b := parsed(t, tableOf("A"+tagged("png", raw)+"B<td>NEXT"))
+	if b.Sheets[0].Rows[0][1].Text != "NEXT" {
+		t.Errorf("%s: neighboring cell changed", name)
+	}
+	cell := b.Sheets[0].Rows[0][0]
+	if good {
+		if b.Report != (Report{Sheets: 1, Rows: 1, Embedded: 1, Media: 1}) || cell.Text != "AB" ||
+			len(cell.images) != 1 || !bytes.Equal(cell.images[0].data, raw) {
+			t.Errorf("%s: expected original PNG, got %+v, %q", name, b.Report, cell.Text)
+		}
+	} else if b.Report != (Report{Sheets: 1, Rows: 1, Broken: 1}) || cell.Text != "A[图片: FAKE…]B" || len(cell.images) != 0 {
+		t.Errorf("%s: expected placeholder, got %+v, %q", name, b.Report, cell.Text)
+	}
+}
+
 func TestPNGExifAndSuggestedPalette(t *testing.T) {
 	var buf bytes.Buffer
 	if err := png.Encode(&buf, image.NewGray(image.Rect(0, 0, 2, 2))); err != nil {
@@ -250,125 +267,11 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 	p := buf.Bytes()
 	checkChunks := func(name string, data []byte, good bool) {
 		t.Helper()
-		raw := bytes.Join([][]byte{p[:33], data, p[33:]}, nil)
-		b := parsed(t, tableOf("A"+tagged("png", raw)+"B<td>NEXT"))
-		if b.Sheets[0].Rows[0][1].Text != "NEXT" {
-			t.Errorf("%s: neighboring cell changed", name)
-		}
-		cell := b.Sheets[0].Rows[0][0]
-		if good {
-			if b.Report != (Report{Sheets: 1, Rows: 1, Embedded: 1, Media: 1}) || cell.Text != "AB" ||
-				len(cell.images) != 1 || !bytes.Equal(cell.images[0].data, raw) {
-				t.Errorf("%s: expected original PNG, got %+v, %q", name, b.Report, cell.Text)
-			}
-		} else if b.Report != (Report{Sheets: 1, Rows: 1, Broken: 1}) || cell.Text != "A[图片: FAKE…]B" || len(cell.images) != 0 {
-			t.Errorf("%s: expected placeholder, got %+v, %q", name, b.Report, cell.Text)
-		}
+		checkPNGChunks(t, name, p, data, good)
 	}
 	check := func(name, kind string, data []byte, good bool) {
 		t.Helper()
 		checkChunks(name, chunk(kind, data), good)
-	}
-	// All variants have a matching profile length, a complete zlib stream
-	// and a correct PNG CRC. Only the ICC tag table or its payload changes.
-	profile := make([]byte, 284)
-	copy(profile[36:], "acsp")
-	be.PutUint32(profile[128:], 11)
-	for i := 0; i < 11; i++ {
-		pos := 132 + 12*i
-		copy(profile[pos:], fmt.Sprintf("fi%02d", i))
-		be.PutUint32(profile[pos+4:], 264)
-		be.PutUint32(profile[pos+8:], 20)
-	}
-	copy(profile[264:], "XYZ ")
-	icc := func(name string, data []byte, good bool) {
-		t.Helper()
-		be.PutUint32(data, uint32(len(data)))
-		var compressed bytes.Buffer
-		compressed.WriteString("FAKE\x00\x00")
-		z := zlib.NewWriter(&compressed)
-		if _, err := z.Write(data); err != nil {
-			t.Fatal(err)
-		}
-		if err := z.Close(); err != nil {
-			t.Fatal(err)
-		}
-		check(name, "iCCP", compressed.Bytes(), good)
-	}
-	icc("shared ICC values", profile, true)
-	for i, name := range []string{"rXYZ", "gXYZ", "bXYZ"} {
-		pos := 132 + i*12
-		copy(profile[pos:], name)
-		for _, size := range []uint32{4, 8, 12, 16, 19, 20} {
-			// The complete shared payload is still there. Each label's
-			// own declared size must include all three coordinates.
-			be.PutUint32(profile[pos+8:], size)
-			icc(fmt.Sprintf("%s size %d", name, size), profile, size == 20)
-		}
-	}
-	copy(profile[264:], "FAKE")
-	icc("wrong colorant payload type", profile, false)
-	copy(profile[264:], "XYZ ")
-	for _, n := range []int{128, 132, 263, 264, 283} {
-		icc(fmt.Sprintf("ICC cut at %d", n), profile[:n], false)
-	}
-	for _, bad := range []struct {
-		pos   int
-		value uint32
-	}{
-		{128, 0}, {128, 0xffffffff}, {256, 260}, {256, 265}, {256, 0xfffffffc}, {260, 7}, {260, 0xffffffff},
-	} {
-		saved := be.Uint32(profile[bad.pos:])
-		be.PutUint32(profile[bad.pos:], bad.value)
-		icc(fmt.Sprintf("invalid ICC field at %d", bad.pos), profile, false)
-		be.PutUint32(profile[bad.pos:], saved)
-	}
-	// Three directory entries share a complete curve. A shortened
-	// declaration must not borrow bytes from the other two entries.
-	curve := make([]byte, 168+40)
-	copy(curve[36:], "acsp")
-	be.PutUint32(curve[128:], 3)
-	for i, name := range []string{"rTRC", "gTRC", "bTRC"} {
-		pos := 132 + 12*i
-		copy(curve[pos:], name)
-		be.PutUint32(curve[pos+4:], 168)
-	}
-	testCurve := func(kind string, param uint32, size int) {
-		copy(curve[168:], kind)
-		be.PutUint32(curve[176:], param)
-		for pos := 140; pos < 168; pos += 12 {
-			be.PutUint32(curve[pos:], uint32(size))
-		}
-		for pos := 140; pos < 168; pos += 12 {
-			for n := 8; n <= size; n += 2 {
-				be.PutUint32(curve[pos:], uint32(n))
-				icc(fmt.Sprintf("%s %s %d size %d", curve[pos-8:pos-4], kind, param, n),
-					curve[:168+size], n == size)
-			}
-		}
-	}
-	for fn, size := range []int{16, 24, 28, 32, 40} {
-		testCurve("para", uint32(fn)<<16, size)
-	}
-	for _, n := range []int{0, 1, 3, 4} {
-		testCurve("curv", uint32(n), 12+2*n)
-	}
-	curve[175] = 1
-	icc("curve reserved byte", curve[:188], false)
-	curve[175] = 0
-	copy(curve[132:], "kTRC")
-	icc("shared gray curve", curve[:188], true)
-	be.PutUint32(curve[140:], 18)
-	icc("short gray curve", curve[:188], false)
-	be.PutUint32(curve[140:], 20)
-	copy(curve[132:], "rTRC")
-	for _, bad := range []struct {
-		kind  string
-		param uint32
-	}{{"curv", 0xffffffff}, {"para", 5 << 16}, {"para", 1}, {"FAKE", 0}} {
-		copy(curve[168:], bad.kind)
-		be.PutUint32(curve[176:], bad.param)
-		icc(fmt.Sprintf("invalid curve %s %d", bad.kind, bad.param), curve[:188], false)
 	}
 	for _, order := range []binary.ByteOrder{le, be} {
 		// One TIFF directory entry. Up to four bytes live in the entry itself.
@@ -512,6 +415,21 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 		check("shared subseconds", "eXIf", fractions("012345\x00", 5), true)
 		check("shared invalid subseconds", "eXIf", fractions("ab2345\x00", 5), false)
 		check("overlapping subseconds", "eXIf", fractions("012345\x006\x00", 7), false)
+		for _, composite := range []struct {
+			tag   uint16
+			count int
+		}{{0xa460, 1}, {0xa461, 2}} {
+			tag, count := composite.tag, composite.count
+			for n := 1; n <= 3; n++ {
+				check(fmt.Sprintf("%v composite %x SHORT × %d", order, tag, n), "eXIf",
+					field(tag, 3, uint32(n), bytes.Repeat(pair[:2], n)), n == count)
+			}
+			check(fmt.Sprintf("%v composite %x LONG", order, tag), "eXIf",
+				field(tag, 4, uint32(count), bytes.Repeat(pair, count)), false)
+			check("same tag outside Exif", "eXIf", entry(tag, 4, 1, pair, 0), true)
+		}
+		check("source exposures ASCII", "eXIf", field(0xa462, 2, 5, []byte("FAKE\x00")), false)
+		check("source exposures inline", "eXIf", field(0xa462, 7, 4, pair), true)
 		for _, tag := range []uint16{0x9214, 0xa214} {
 			for n := uint32(1); n <= 5; n++ {
 				good := n == 2 || tag == 0x9214 && (n == 3 || n == 4)
@@ -535,7 +453,7 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 		for _, code := range []string{"????????", "ASCII123", "UNICODE!"} {
 			check("bad comment code", "eXIf", field(0x9286, 7, 12, []byte(code+"FAKE")), false)
 		}
-		for _, tag := range []uint16{0x8828, 0x927c, 0xa20c, 0xa302, 0xa40b} {
+		for _, tag := range []uint16{0x8828, 0x927c, 0xa20c, 0xa302, 0xa40b, 0xa462} {
 			check("opaque data", "eXIf", field(tag, 7, 8, zero), true)
 			check("opaque SHORT", "eXIf", child(short(tag, 1)), false)
 			check("opaque outside Exif", "eXIf", short(tag, 1), true)

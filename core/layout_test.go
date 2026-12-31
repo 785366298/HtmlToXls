@@ -656,3 +656,59 @@ func TestPanelWrapBoundaries(t *testing.T) {
 		check(tc.glyph, tc.n, false, tc.full)
 	}
 }
+
+func TestFullwidthColumnWidths(t *testing.T) {
+	for i, g := range []rune("ＭＷW@%M") {
+		label := strings.Repeat(string(g), 20)
+		b := parsed(t, tableOf(label+"<td>NEXT"))
+		if err := b.Write(&faultWriter{1 << 20}); err != nil {
+			t.Fatal(err)
+		}
+		s := b.Sheets[0]
+		if got, want := s.widths[0], []int{44, 44, 41, 41, 41, 33}[i]; got != want {
+			t.Errorf("%c: column width %d, want %d", g, got, want)
+		}
+		if s.Rows[0][0].Text != label || s.Rows[0][1].Text != "NEXT" {
+			t.Errorf("%c: text changed", g)
+		}
+	}
+}
+
+// Maximum combined length of two successive runs at 582 px, measured
+// in Calc with a space, hyphen and slash respectively. One more symbol
+// makes each run need its own line, even with a shortened final segment.
+func TestSymbolPairBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		glyphs        string
+		regular, bold [3]int
+	}{
+		{"∝", [3]int{61, 61, 60}, [3]int{61, 61, 60}},
+		{"≡", [3]int{74, 74, 73}, [3]int{74, 74, 73}},
+		{"∴∵", [3]int{68, 67, 66}, [3]int{62, 61, 61}},
+		{"µ", [3]int{75, 75, 74}, [3]int{75, 75, 74}},
+		{"μ", [3]int{75, 75, 74}, [3]int{71, 70, 70}},
+		{"∊", [3]int{60, 60, 59}, [3]int{58, 57, 56}},
+		{"∋", [3]int{50, 49, 48}, [3]int{48, 48, 47}},
+		{"∠", [3]int{48, 48, 47}, [3]int{48, 48, 47}},
+		{"∥", [3]int{87, 86, 85}, [3]int{87, 86, 85}},
+		{"⊂⊃⊆⊇", [3]int{52, 51, 50}, [3]int{52, 51, 50}},
+		{"≪≫", [3]int{41, 41, 40}, [3]int{41, 41, 40}},
+		{"∅", [3]int{50, 49, 48}, [3]int{50, 50, 49}},
+	} {
+		for _, g := range tc.glyphs {
+			for weight, limits := range [][3]int{tc.regular, tc.bold} {
+				for j, sep := range []string{" ", "-", "/"} {
+					limit := limits[j]
+					for _, n := range []int{limit, limit + 1} {
+						a, b := strings.Repeat(string(g), n/2), strings.Repeat(string(g), n-n/2)
+						txt := strings.Repeat(a+sep+b+sep, 11) + a + sep + "N" + strings.Repeat(string(g), n-n/2-5) + "-END"
+						lines := wrappedLines(&Cell{Text: txt}, 582, weight == 1)
+						if n == limit && (lines < 12 || lines > 13) || n > limit && (lines < 23 || lines > 24) {
+							t.Errorf("%c total=%d limit=%d sep=%q bold=%t: got %d lines", g, n, limit, sep, weight == 1, lines)
+						}
+					}
+				}
+			}
+		}
+	}
+}

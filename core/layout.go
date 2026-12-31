@@ -94,7 +94,7 @@ func glyphPixels(r rune) int {
 		r >= 0x2200 && r <= 0x22ff || r >= 0x27c0 && r <= 0x27ef || r >= 0x2980 && r <= 0x2aff ||
 		unicode.IsUpper(r) && unicode.Is(unicode.Cyrillic, r) || strings.ContainsRune("…—―‰※ÆŒæœ", r):
 		return 15
-	case strings.ContainsRune("W@%Ｍ", r):
+	case strings.ContainsRune("W@%", r):
 		return 14
 	case unicode.Is(unicode.Cyrillic, r):
 		return 12
@@ -158,7 +158,9 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		return 370, 0
 	case 'r':
 		return weight(444, 520), 0
-	case '(', ')':
+	case '(', ')', '-':
+		// A retained hyphen takes 4.44 px. A slash also needs room
+		// for the following glyph, accounted for in wrappedLines.
 		return 444, 0
 	case '*':
 		return 520, 0
@@ -172,14 +174,28 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		return weight(837, 901), 0
 	case '∇':
 		return weight(889, 930), 0
-	// At 582 px, space-separated pairs fit up to 61, 74 and 68
-	// symbols respectively. Bold ∴ fits 62.
+	// Calibrated at the wrap boundaries of consecutive symbol runs
+	// in Calc. Some neighboring signs use different fallback faces.
 	case '∝':
 		return 938, 0
 	case '≡':
 		return 771, 0
-	case '∴':
-		return weight(849, 920), 0
+	case '∴', '∵':
+		return weight(849, 926), 0
+	case '∊':
+		return weight(950, 993), 0
+	case '∋':
+		return weight(1155, 1187), 0
+	case '∠':
+		return 1187, 0
+	case '∥':
+		return 663, 0
+	case '⊂', '⊃', '⊆', '⊇':
+		return 1109, 0
+	case '≪', '≫':
+		return 1386, 0
+	case '∅':
+		return weight(1155, 1135), 0
 	case '№':
 		return weight(1430, 1486), 0
 	case 'i', 'j', 'l':
@@ -253,7 +269,7 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 	case 'µ': // Micro sign (U+00B5) has its own bold face.
 		return 762, 0
 	case 'μ':
-		return weight(768, 815), 0
+		return weight(762, 809), 0
 	case 'ω':
 		return weight(1041, 1126), 0
 	case 'π':
@@ -347,7 +363,7 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 	case r >= '⑪' && r <= '⑳':
 		// These use a full-em fallback in both weights.
 		return 1334, 0
-	case r >= 0x2208 && r <= 0x220d:
+	case r == '∈' || r == '∉' || r == '∌' || r == '∍':
 		advance, flowAdjustment = 1155, 45
 	case r >= 0x2295 && r <= 0x229f || strings.ContainsRune("↤↦⇄⇆⇌", r):
 		advance, flowAdjustment = 1110, 90

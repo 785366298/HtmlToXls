@@ -491,6 +491,20 @@ for bold in (False, True):
         for n in lengths:
             labels.append(((g*n+" ")*23+"N"+g*(n-5)+"-END", 232, 1))
             panel_cases += 1
+    # The next 20 regular and 24 bold panels also fit on 12 lines.
+    # Alternate unequal runs and retain both delimiters when applicable.
+    pairs = [("∝",61,"-"), ("≡",74,"-"), ("µ",75,"-"), ("μ",70 if bold else 75,"-")]
+    for glyphs, lengths in [("∵",[29,31]), ("∠",[23]), ("∥",[38,40]),
+                            ("⊂⊃⊆⊇",[24,26]), ("≪≫",[20]), ("∅",[24])]:
+        pairs.extend((g,2*n," ") for g in glyphs for n in lengths)
+    if bold:
+        pairs.extend([("μ",71," "), ("μ",70,"/"), ("∊",46," "), ("∋",46," ")])
+    assert len(pairs) == (24 if bold else 20)
+    for g, total, sep in pairs:
+        n, m = total//2, (total+1)//2
+        label = (g*n+sep+g*m+sep)*11+g*n+sep+"N"+g*(m-5)+"-END"
+        labels.append((label, 232, 1))
+        panel_cases += 1
     # All twenty circled numbers, including the font change after ⑩.
     length = 25 if bold else 24
     for code in range(0x2460, 0x2474):
@@ -515,7 +529,7 @@ for bold in (False, True):
             word_pairs.append(len(labels)+1)
             labels.extend(((g*n+sep)*(runs-1)+letter+last+"-END",h,down) for letter in "NH")
 assert len(word_pairs)-previous_pairs == (39+42-6) + 40 + 9*9
-assert panel_cases == 13
+assert panel_cases == 13+44
 assert len(labels)-fallback_start == 2*(30+39+42-6+40+9*9)+panel_cases
 
 # Bold last-word changes must be visible on plain, illustrated and merged rows.
