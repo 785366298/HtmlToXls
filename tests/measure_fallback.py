@@ -18,6 +18,8 @@ BLOCKS = [
     (0x10A0, 0x10D0, "asomtavruli"),
     (0x2C00, 0x2C60, "glagolitic"),
     (0x2D00, 0x2D30, "nuskhuri"),
+    (0x2C80, 0x2D00, "coptic"),
+    (0x2D30, 0x2D80, "tifinagh"),
 ]
 
 
@@ -28,8 +30,12 @@ def advance(word):
 def measure():
     work = BUILD / "measure"
     work.mkdir(exist_ok=True)
-    letters = [chr(i) for start, stop, _ in BLOCKS for i in range(start, stop)
-               if unicodedata.category(chr(i)).startswith("L")]
+    letters = []
+    for start, stop, name in BLOCKS:
+        # The Coptic and Tifinagh probes also cover non-letter signs.
+        categories = "LPSN" if name in ("coptic", "tifinagh") else "L"
+        letters.extend(chr(i) for i in range(start, stop)
+                       if unicodedata.category(chr(i))[0] in categories)
     for i in range(0, len(letters), 240):
         batch = letters[i:i+240]
         src = work / f"letters-{i}.html"

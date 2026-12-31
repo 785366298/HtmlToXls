@@ -95,6 +95,9 @@ func TestSegmentLayout(t *testing.T) {
 		glyph, sep          string
 		length, words, down int
 	}{
+		{"æ", "/", 24, 18, 1}, {"æ", "/", 24, 40, 2},
+		{"μ", " ", 38, 18, 1}, {"μ", " ", 38, 40, 2},
+		{"ⵋ", " ", 27, 18, 1}, {"ⵋ", " ", 27, 40, 2},
 		{"0", "-", 42, 18, 1}, {"A", "/", 34, 18, 1}, {"Ŵ", " ", 26, 18, 1},
 		{"→", " ", 22, 7, 1}, {"→", " ", 22, 10, 1}, {"→", " ", 22, 18, 1},
 		{"0", " ", 42, 40, 2}, {"0", " ", 42, 64, 3},
@@ -534,6 +537,10 @@ func TestFallbackBreaks(t *testing.T) {
 		head       bool
 		lines      int
 	}{
+		{"æ", "/", 23, false, 10},
+		{"æ", "-", 24, false, 10}, {"æ", " ", 24, false, 10},
+		{"μ", " ", 38, false, 18}, {"μ", " ", 37, false, 10},
+		{"ⵋ", " ", 27, false, 18}, {"ⵋ", " ", 25, true, 18},
 		{"ᐮ", "/", 19, false, 17}, {"ᐮ", "/", 18, false, 9},
 		{"ᐮ", "-", 19, false, 10}, {"ᐮ", " ", 19, false, 10},
 		{"ᐮ", "/", 16, true, 10}, {"ᣀ", "-", 22, true, 18},
@@ -549,6 +556,28 @@ func TestFallbackBreaks(t *testing.T) {
 	}
 }
 
+// A slash can leave space for another segment on the same line. Check
+// both sides of the measured break, including a shortened final word.
+func TestSlashPanelBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		glyph string
+		n     int
+		head  bool
+	}{
+		{"æ", 23, false}, {"æ", 23, true}, {"μ", 37, false},
+		{"Խ", 23, false}, {"Խ", 22, true}, {"σ", 31, true}, {"ᐮ", 18, false},
+	} {
+		for _, n := range []int{tc.n, tc.n + 1} {
+			word := strings.Repeat(tc.glyph, n)
+			c := Cell{Text: strings.Repeat(word+"/", 23) + "N" + strings.Repeat(tc.glyph, n-5) + "-END"}
+			lines := wrappedLines(&c, 582, tc.head)
+			if n == tc.n && (lines < 12 || lines > 13) || n > tc.n && lines < 23 {
+				t.Errorf("%+v length %d: got %d lines", tc, n, lines)
+			}
+		}
+	}
+}
+
 // Exercise both sides of the space-separated word boundary. Long rows
 // must reserve text space even when the full image no longer fits.
 func TestPanelWrapBoundaries(t *testing.T) {
@@ -557,6 +586,11 @@ func TestPanelWrapBoundaries(t *testing.T) {
 		n     int
 		full  bool
 	}{
+		{"–", 39, true}, {"–", 40, false}, {"–", 41, false},
+		{"ω", 27, true}, {"ω", 28, false}, {"μ", 37, true}, {"μ", 38, false},
+		{"%", 25, true}, {"!", 79, true}, {"|", 81, true}, {"[", 63, true},
+		{"@", 21, true}, {"@", 22, false}, {"®", 29, true}, {"®", 30, false},
+		{"φ", 33, true}, {"φ", 34, false}, {"★", 24, true}, {"★", 25, false},
 		{"#", 38, true}, {"#", 39, true}, {"#", 40, false},
 		{"Å", 32, true}, {"Å", 33, false}, {"æ", 24, true}, {"æ", 25, false},
 		{"Я", 30, true}, {"Я", 31, false}, {"—", 22, true}, {"…", 22, false},

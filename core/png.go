@@ -106,16 +106,21 @@ func exifFieldOK(parent, tag uint16, typ, count int, value []byte, order binary.
 		}
 	case 0x8769: // Exif
 		switch tag {
-		case 0x829a, 0x829d, 0x9202, 0x9205, 0x9206, 0x920a, 0xa404:
-			// ExposureTime, FNumber, ApertureValue, MaxApertureValue,
-			// SubjectDistance, FocalLength and DigitalZoomRatio.
+		case 0x829a, 0x829d, 0x9102, 0x9202, 0x9205, 0x9206, 0x920a,
+			0xa20b, 0xa20e, 0xa20f, 0xa215, 0xa404:
+			// ExposureTime, FNumber, CompressedBitsPerPixel, ApertureValue,
+			// MaxApertureValue, SubjectDistance, FocalLength, FlashEnergy,
+			// FocalPlaneX/YResolution, ExposureIndex and DigitalZoomRatio.
 			return rational()
 		case 0x9201, 0x9203, 0x9204:
 			// ShutterSpeedValue, BrightnessValue and ExposureBiasValue
 			// are SRATIONAL. Negative numerators are valid.
 			return typ == 10 && count == 1 && order.Uint32(value[4:]) != 0
-		case 0xa001, 0xa402, 0xa403, 0xa406:
-			// ColorSpace, ExposureMode, WhiteBalance and SceneCaptureType.
+		case 0x8822, 0x9207, 0x9208, 0x9209, 0xa001, 0xa210, 0xa402, 0xa403,
+			0xa405, 0xa406, 0xa408, 0xa409, 0xa40a, 0xa40c:
+			// ExposureProgram, MeteringMode, LightSource, Flash, ColorSpace,
+			// FocalPlaneResolutionUnit, ExposureMode, WhiteBalance, FocalLengthIn35mmFilm,
+			// SceneCaptureType, Contrast, Saturation, Sharpness and SubjectDistanceRange.
 			return typ == 3 && count == 1
 		case 0xa002, 0xa003: // PixelXDimension, PixelYDimension
 			return dimension()

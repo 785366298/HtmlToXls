@@ -40,8 +40,12 @@ func fallbackWidths(r rune) (int, int) {
 		m = mtavruli[r-0x1c90]
 	case r >= 0x2c00 && r < 0x2c00+rune(len(glagolitic)):
 		m = glagolitic[r-0x2c00]
+	case r >= 0x2c80 && r < 0x2c80+rune(len(coptic)):
+		m = coptic[r-0x2c80]
 	case r >= 0x2d00 && r < 0x2d00+rune(len(nuskhuri)):
 		m = nuskhuri[r-0x2d00]
+	case r >= 0x2d30 && r < 0x2d30+rune(len(tifinagh)):
+		m = tifinagh[r-0x2d30]
 	}
 	return int(m.regular), int(m.bold)
 }
@@ -64,7 +68,7 @@ func glyphPixels(r rune) int {
 		return 30
 	case r == '\u2e3b': // three-em dash
 		return 45
-	case r >= 0x2e0e && r <= 0x2e11 || strings.ContainsRune("⸦⸧⸪⸬⹃Ⓜ", r):
+	case r >= 0x2e0e && r <= 0x2e11 || strings.ContainsRune("⸦⸧⸪⸬⸭⹃Ⓜ", r):
 		// Wide editorial marks and circled M in the fallback font.
 		return 18
 	case r >= 'Ḿ' && r <= 'ṃ' || r >= 'Ớ' && r <= 'ự' && unicode.IsUpper(r) ||
@@ -126,15 +130,15 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		return weight(regular, bold), 0
 	}
 	switch r {
-	case 'a', 'e', '_', '#', '$', '£', '¥', '€', 'ą', 'а', 'à', 'á', 'â', 'ã', 'ä', 'å', 'è', 'é', 'ê', 'ë':
+	case 'a', 'e', '_', '#', '$', '£', '¥', '€', 'ą', 'а', 'е', '–', '§', 'à', 'á', 'â', 'ã', 'ä', 'å', 'è', 'é', 'ê', 'ë':
 		return weight(738, 742), 0
-	case 'b', 'd', 'g', 'h', 'n', 'o', 'p', 'q', 'u', 'L', 'Ł', '?', 'ñ', 'ò', 'ó', 'ô', 'õ', 'ö', 'ù', 'ú', 'û', 'ü':
+	case 'b', 'd', 'g', 'h', 'n', 'o', 'p', 'q', 'u', 'L', 'Ł', '?', 'о', 'ñ', 'ò', 'ó', 'ô', 'õ', 'ö', 'ù', 'ú', 'û', 'ü':
 		return weight(738, 815), 0
-	case 'c', 'J', 'k', 's', 'v', 'x', 'y', 'š', 'ć', 'λ', 'γ', 'ç', 'ý', 'ÿ':
+	case 'c', 'J', 'k', 's', 'v', 'x', 'y', 'š', 'ć', 'λ', 'γ', 'κ', 'ν', 'с', 'ç', 'ý', 'ÿ':
 		return weight(665, 742), 0
 	case 'z':
 		return 665, 0
-	case 'f', 't', '!', ':', ';':
+	case 'f', 't', 'ŧ', '[', ']', '!', ':', ';':
 		return weight(370, 445), 0
 	case 'I', '.', ',', 'î', 'í', 'ì', 'ï':
 		return 370, 0
@@ -144,30 +148,64 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		return 444, 0
 	case '*':
 		return 520, 0
-	case '+', '=', '~':
+	case '+', '=', '~', '<', '>', '×':
 		return 778, 0
-	case '≠':
+	case '≠', '±', '÷', '≤', '≥', '√':
 		return 732, 0
 	case 'i', 'j', 'l':
 		return weight(294, 370), 0
-	case 'A', 'B', 'K', 'Å', 'Á', 'À', 'Â', 'Ã', 'Ä', 'Δ':
+	case 'A', 'B', 'K', 'Å', 'Á', 'À', 'Â', 'Ã', 'Ä', 'Δ', 'В':
 		return weight(900, 963), 0
 	case 'E', 'P', 'S', 'V', 'X', 'Y', 'Ε', 'É', 'È', 'Ê', 'Ë':
 		return 900, 0
-	case 'C', 'D', 'H', 'N', 'R', 'U', 'Π', 'Я':
+	case 'C', 'D', 'H', 'N', 'R', 'U', 'Π', 'Я', 'Ç', 'Ñ', 'Ü', 'Ù':
 		return 960, 0
 	case 'w':
 		return weight(960, 1040), 0
-	case 'G', 'O', 'Q', 'Ø', 'Ο', 'Ö':
+	case 'G', 'O', 'Q', 'Ø', 'Ο', 'Ö', 'О':
 		return 1030, 0
-	case 'F', 'T', 'Z', 'ß', 'Ż', 'ø':
+	case 'F', 'T', 'Z', 'ß', 'Ż', 'ø', 'Т', '¿', '∆':
 		return 815, 0
-	case 'M':
+	case 'M', 'М', '¼':
 		return 1100, 0
 	case 'm', 'ḿ', 'ṁ', 'ṃ', 'ᵯ':
 		return weight(1100, 1190), 0
-	case 'æ':
+	case 'æ', '%':
 		return 1186, 0
+	case '@':
+		return weight(1354, 1301), 0
+	case '|':
+		return weight(346, 372), 0
+	case '{', '}':
+		return weight(444, 519), 0
+	case '¡':
+		return 444, 0
+	case '°':
+		return 532, 0
+	case '¶':
+		return weight(716, 742), 0
+	case '•':
+		return 467, 0
+	case '^':
+		return weight(626, 778), 0
+	case '©', '®':
+		return 982, 0
+	case '∞':
+		return 950, 0
+	case '♠':
+		return 708, 0
+	case '★':
+		return 1199, 0
+	case '♥':
+		return 791, 0
+	case 'и':
+		return weight(744, 819), 0
+	case 'в':
+		return weight(708, 819), 0
+	case 'т':
+		return weight(611, 652), 0
+	case 'я':
+		return weight(722, 778), 0
 	case 'Д':
 		return weight(900, 950), 0
 	case 'Б':
@@ -176,16 +214,30 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		return weight(806, 836), 0
 	case 'α':
 		return weight(772, 820), 0
-	case 'β', 'μ':
+	case 'β':
 		return weight(760, 815), 0
+	case 'μ':
+		return weight(768, 815), 0
+	case 'ω':
+		return weight(1041, 1126), 0
+	case 'π':
+		return weight(919, 1021), 0
+	case 'δ':
+		return weight(742, 808), 0
+	case 'φ':
+		return weight(865, 954), 0
+	case 'χ':
+		return weight(699, 767), 0
+	case 'ε':
+		return weight(594, 632), 0
 	case 'θ':
 		return weight(738, 725), 0
 	case 'σ':
-		return weight(825, 915), 0
+		return weight(825, 913), 0
 	case 'Ɱ':
 		return weight(1200, 1260), 0
 	case 'Խ':
-		return weight(1230, 1290), 0
+		return weight(1215, 1268), 0
 	case '⸎':
 		return weight(1375, 1390), 0
 	}
@@ -281,6 +333,15 @@ func wrappedLines(c *Cell, width int, head bool) int {
 	}
 	for word := range strings.SplitSeq(c.Text, " ") {
 		start, gap := 0, space
+		// Calc can split runs of these punctuation marks inside a word.
+		// Keep a single mark attached to ordinary text.
+		if len(word) > 1 && strings.Trim(word, "%![]{}") == "" {
+			for i := range word {
+				place(word[i:i+1], gap, 0)
+				gap = 0
+			}
+			continue
+		}
 		for i, r := range word {
 			// Han text can break between ideographs. Fit whole glyphs,
 			// without carrying a fraction of one onto the next line.
@@ -291,18 +352,20 @@ func wrappedLines(c *Cell, width int, head bool) int {
 			}
 			if han || r == '-' || r == '/' || r == '‐' || r == '–' || r == '—' {
 				end := i + utf8.RuneLen(r)
-				// Calc can break earlier at a slash before a fallback
+				// A run of en dashes stays together at a space boundary.
+				if r == '–' && strings.HasPrefix(word[end:], "–") {
+					continue
+				}
+				// Calc can break earlier at a slash before a wide
 				// glyph. Test the remaining room using one glyph in
 				// place of the slash, without charging this margin
 				// repeatedly to the width already used.
 				reserve := 0
 				if r == '/' && end < len(word) {
 					next, _ := utf8.DecodeRuneInString(word[end:])
-					if regular, _ := fallbackWidths(next); regular > 0 {
-						advance, _ := segmentAdvance(next, head)
-						slash, _ := segmentAdvance(r, head)
-						reserve = max(0, advance-slash)
-					}
+					advance, _ := segmentAdvance(next, head)
+					slash, _ := segmentAdvance(r, head)
+					reserve = max(0, advance-slash)
 				}
 				place(word[start:end], gap, reserve)
 				start, gap = end, 0

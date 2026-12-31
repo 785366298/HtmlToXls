@@ -7,6 +7,7 @@ import sys
 import struct
 import subprocess
 import tempfile
+from html import escape
 from pathlib import Path
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
@@ -256,6 +257,11 @@ extended.extend("FAKE-"+g*(30 if g in "⸎⸏Ⓜ" else 42) for g in "Խախպლ
 extended.extend("FAKE-"+g*41 for g in "ᐫᐮᑃᓊᓜᓨᔞᔡᘵᘻᙜᲓḿṂᵯ")
 # Compare the complete 32-glyph set, including partially clipped tails.
 extended.extend("FAKE-"+g*42 for g in "ᢻᢼᣀᣂᣆᣋᣌᣍᣏᣐႠႣႧႫႭႰႳႴᎤᎲᎺᏊᏪᏬ֍֎ᐫᐮᲓᵯ中A")
+# Keep all 25 audit glyphs in both weights, reusing existing controls.
+for glyph in "⳪⳼ⴱⴲⴼⵀⵁⵋⵔⵕⵙⵚ⸭ᢻᐮᣆᎺ֍Ⴇ⸎ⱮᲓᙱ中A":
+    prefix = "FAKE-"+glyph*42
+    if prefix not in extended:
+        extended.append(prefix)
 texts.extend(prefix+"-END" for prefix in extended)
 visible.extend(prefix+"-EHD" for prefix in extended)
 texts.extend(visible)
@@ -310,8 +316,7 @@ with ZipFile(READ / "multi.xlsx") as z:
         assert img.size == expected.size and img.convert("RGB").tobytes() == expected.convert("RGB").tobytes()
         assert max(abs(w-img.width), abs(h-img.height)) <= 1, (w,h,img.size)
     print("Calc multi: 2 sheets, 5 pictures / 4 BLIPs, pixels, merge, 32767 UTF-16 units OK")
-# The display and panel sets each have nearly 500 sheets. Keep a
-# separate, bounded allowance for each of these large Calc exports.
+# Keep a separate, bounded allowance for each large Calc export.
 large_timeout = 240
 calc([sample, cross], "pdf")
 for path in display:
@@ -420,6 +425,20 @@ for chars, lo, hi in [
             labels.append(((g*n+" ")*23+"N"+g*(n-5)+"-END", 232, 1))
 assert len(labels)-before == 94
 
+# These 144 runs occupy 8-13 lines in Calc. All have space for a full panel.
+before = len(labels)
+for chars, lo, hi in [
+        ("¼",22,24), ("ŧ",47,49), ("–",39,39), ("°",49,51), ("§оеχε",37,39),
+        ("¶",38,40), ("%М",23,25), ("@",21,21), ("!",79,79), ("|",79,81),
+        ("[]¡",61,63), ("{}",63,65), ("^",44,46), ("><",37,37), ("±÷×и≤≥",35,37),
+        ("•",57,59), ("¿",31,33), ("©®Ç",29,29), ("ÑÜÙ",29,30), ("О∞♥",26,28),
+        ("Т√",32,34), ("Вπ",29,31), ("с",40,42), ("вяδ",36,38), ("т",42,44),
+        ("κν",39,41), ("φ",32,33), ("∆♠",27,29), ("★",23,24)]:
+    for g in chars:
+        for n in range(lo,hi+1):
+            labels.append(((g*n+" ")*23+"N"+g*(n-5)+"-END", 232, 1))
+assert len(labels)-before == 144
+
 # Compare the last letter change at the same font, weight and break
 # boundary on a plain row, above a picture, and across two rows.
 fallback_start = len(labels)
@@ -427,16 +446,19 @@ for bold in (False, True):
     if bold:
         head_start = len(labels)
         cases = [("ᐮ",16,"/"), ("ᣆ",21," "), ("Ꮊ",24," "), ("ᣀ",22,"-"),
-                 ("r",57," "), ("f",68,"/"), ("i",86,"-")]
+                 ("r",57," "), ("f",68,"/"), ("i",86,"-"),
+                 ("æ",24,"/"), ("μ",38," "), ("ⵋ",25," ")]
     else:
         cases = [("ᐮ",19,"/"), ("ᐮ",19,"-"), ("ᐮ",19," "), ("ᐮ",18,"/"),
-                 ("ᣆ",21," "), ("Ꮊ",24," ")]
+                 ("ᣆ",21," "), ("Ꮊ",24," "),
+                 ("æ",24,"/"), ("μ",38," "), ("æ",23,"/"), ("μ",37," "),
+                 ("æ",24,"-"), ("μ",38,"-"), ("æ",24," "), ("μ",38,"/"), ("ⵋ",27," ")]
     for g,n,sep in cases:
         for runs,h,down in [(18,0,1), (18,96,1), (40,0,2)]:
             last = g*(n*3//2 if h and bold else n)
             word_pairs.append(len(labels)+1)
             labels.extend(((g*n+sep)*(runs-1)+letter+last+"-END",h,down) for letter in "NH")
-assert len(labels)-fallback_start == 2*39
+assert len(labels)-fallback_start == 2*(39+42-6)
 
 # Bold last-word changes must be visible on plain, illustrated and merged rows.
 for g,n,sep in [("r",58," "), ("i",87,"-"), ("f",69,"/"), ("l",87," "), ("fill",19," ")]:
@@ -447,7 +469,7 @@ for g,n,sep in [("r",58," "), ("i",87,"-"), ("f",69,"/"), ("l",87," "), ("fill",
         labels.extend(((word+sep)*(runs-1)+letter+last+"-END", h, down) for letter in "NH")
 npics = sum(bool(h) for _,h,_ in labels)
 nrows = sum(down for _,_,down in labels)
-mixed = convert("panels", "".join(f"<table><tr><{'th' if i >= head_start else 'td'} rowspan='{down}'>"+label+
+mixed = convert("panels", "".join(f"<table><tr><{'th' if i >= head_start else 'td'} rowspan='{down}'>"+escape(label)+
                 (tag(panels[h]) if h else "")+"<td>NEXT"+"<tr><td>"*(down-1)+"</table>"
                 for i,(label,h,down) in enumerate(labels)), [len(labels),nrows,npics,2,0,0,0,0,0,0])
 payload = check_biff(mixed, len(labels), npics, 2)
