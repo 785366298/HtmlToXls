@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"hash/crc32"
 	"io"
+	"math/big"
 	"sort"
 	"time"
 	"unicode/utf8"
@@ -48,22 +49,29 @@ func exifDate(d []byte) bool {
 	return err == nil
 }
 
+// The three unsigned RATIONALs may include fractional degrees or minutes.
+// Sum exactly so even a tiny fraction of a second past a pole is rejected.
+func gpsCoordinateOK(value []byte, order binary.ByteOrder, limit int64) bool {
+	var total, part big.Rat
+	for i, scale := range [...]int64{1, 60, 3600} {
+		num := int64(order.Uint32(value[i*8:]))
+		den := int64(order.Uint32(value[i*8+4:]))
+		if den == 0 || i > 0 && num >= 60*den {
+			return false
+		}
+		total.Add(&total, part.SetFrac64(num, den*scale))
+	}
+	return total.Cmp(part.SetInt64(limit)) <= 0
+}
+
 // TIFF tag numbers are local to an IFD. The pointer tag identifies the
 // subdirectory, with zero denoting the main image and its thumbnails.
 func exifFieldOK(parent, tag uint16, typ, count int, value []byte, order binary.ByteOrder) bool {
 	dimension := func() bool {
 		return count == 1 && (typ == 3 && order.Uint16(value) != 0 || typ == 4 && order.Uint32(value) != 0)
 	}
-	rationals := func(n int) bool {
-		if typ != 5 || count != n {
-			return false
-		}
-		for i := range n {
-			if order.Uint32(value[8*i+4:]) == 0 {
-				return false
-			}
-		}
-		return true
+	rational := func() bool {
+		return typ == 5 && count == 1 && order.Uint32(value[4:]) != 0
 	}
 	switch parent {
 	case 0:
@@ -82,12 +90,12 @@ func exifFieldOK(parent, tag uint16, typ, count int, value []byte, order binary.
 			return true
 		case 0x0106: // PhotometricInterpretation (zero is WhiteIsZero)
 			return typ == 3 && count == 1
-		case 0x010f, 0x0110: // Make, Model
+		case 0x010e, 0x010f, 0x0110, 0x0131: // ImageDescription, Make, Model, Software
 			return typ == 2
 		case 0x0103, 0x0115: // Compression, SamplesPerPixel
 			return typ == 3 && count == 1 && order.Uint16(value) != 0
 		case 0x011a, 0x011b: // XResolution, YResolution
-			return rationals(1)
+			return rational()
 		case 0x011c: // PlanarConfiguration: chunky or planar
 			return typ == 3 && count == 1 && (order.Uint16(value) == 1 || order.Uint16(value) == 2)
 		case 0x0128: // ResolutionUnit: none, inch, centimeter
@@ -95,8 +103,8 @@ func exifFieldOK(parent, tag uint16, typ, count int, value []byte, order binary.
 		}
 	case 0x8769: // Exif
 		switch tag {
-		case 0x829a, 0x829d: // ExposureTime, FNumber
-			return rationals(1)
+		case 0x829a, 0x829d, 0x920a: // ExposureTime, FNumber, FocalLength
+			return rational()
 		case 0xa001: // ColorSpace
 			return typ == 3 && count == 1
 		case 0xa002, 0xa003: // PixelXDimension, PixelYDimension
@@ -108,10 +116,16 @@ func exifFieldOK(parent, tag uint16, typ, count int, value []byte, order binary.
 			return typ == 1 && count == 4
 		case 1: // GPSLatitudeRef, including the ASCII terminator
 			return typ == 2 && count == 2 && (value[0] == 'N' || value[0] == 'S') && value[1] == 0
-		case 2, 4: // GPSLatitude, GPSLongitude: degrees, minutes, seconds
-			return rationals(3)
+		case 2: // GPSLatitude
+			return typ == 5 && count == 3 && gpsCoordinateOK(value, order, 90)
 		case 3: // GPSLongitudeRef
 			return typ == 2 && count == 2 && (value[0] == 'E' || value[0] == 'W') && value[1] == 0
+		case 4: // GPSLongitude
+			return typ == 5 && count == 3 && gpsCoordinateOK(value, order, 180)
+		case 5: // GPSAltitudeRef
+			return typ == 1 && count == 1 && value[0] <= 3
+		case 6: // GPSAltitude
+			return rational()
 		}
 	}
 	return true

@@ -238,6 +238,9 @@ visible.extend("FAKE-"+s+"-EHD" for s in combinations)
 extra = "ŴǄǇǊǱǢǼʤǶΜΨϢ⁘⁙⁓₪₨₼⋘⋙⨌"
 texts.extend("FAKE-"+g*n+"-END" for g in extra for n in (30, 45))
 visible.extend("FAKE-"+g*(45 if g in "Ψ₪" else 30)+"-EHD" for g in extra)
+extended = ["FAKE-"+g*(30 if g in "℻⁗" else 42) for g in "ƜƢɯɰɱʣʥẀẂẄẆẈ℻⁗Ŵ"]
+texts.extend(prefix+"-END" for prefix in extended)
+visible.extend(prefix+"-EHD" for prefix in extended)
 texts.extend(visible)
 display = []
 for head in (False, True):
@@ -305,7 +308,12 @@ for path in display:
     for tail in visible:
         a = render(pdf, texts.index(tail[:-3]+"END")+1, 144)
         b = render(pdf, texts.index(tail)+1, 144)
-        assert ImageChops.difference(a,b).getbbox(), (pdf,tail)
+        change = ImageChops.difference(a,b)
+        assert change.getbbox(), (pdf,tail)
+        if tail[:-4] in extended:
+            # Partial clipping also changes pixels. The unobstructed N/H
+            # change in this set covers at least 65 pixels at 144 dpi.
+            assert sum(change.convert("L").histogram()[1:]) >= 65, (pdf,tail)
 print(f"Calc PDF: sample, {2*len(texts)} exact body/header pages with NEXT, {2*len(visible)} visible END/EHD pairs")
 pdf = READ / "fallback.pdf"
 pages = pdf_pages(pdf)
@@ -339,8 +347,19 @@ for height in (96, 0):
             labels.append((label, height, down))
             if g == "0" and sep == " " and height == 96 and down == 1:
                 square_controls.add(label)
+    for g, n, runs, sep, down in [
+        ("O",28,18,"-",1), ("G",28,18,"-",1), ("Q",28,18,"/",1), ("G",28,18,"/",1),
+        ("Ю",22,18," ",1), ("Ẅ",28,18," ",1), ("0",79,10,"-",1), ("A",67,10,"/",1),
+        ("G",28,40,"/",2),
+    ]:
+        word_pairs.append(len(labels)+1)
+        for letter in "NH":
+            labels.append(((g*n+sep)*(runs-1)+letter+g*(n-1)+"-END", height, down))
 for g, n in [("0",37),("0",38),("A",30),("A",31),("B",30),("1",38),("W",21),("X",29),
-             ("中",20),("∈",23),("⊗",23),("Ж",23),("↑",33),("✓",25)]:
+             ("中",20),("∈",23),("⊗",23),("Ж",23),("↑",33),("✓",25),
+             ("C",29),("D",29),("M",26),("m",26),("a",37),("a",38),
+             ("F",29),("F",30),("F",31),("T",30),("T",31),("T",32),
+             ("中",21),("x",37),("x",39),("W",23),("↑",35),("✓",26),("∈",25),("⊗",25)]:
     labels.append(((g*n+" ")*23+"N"+g*(n-5)+"-END", 232, 1))
 npics = sum(bool(h) for _,h,_ in labels)
 nrows = sum(down for _,_,down in labels)

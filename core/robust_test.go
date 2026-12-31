@@ -305,11 +305,11 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 		for _, v := range []uint16{0, 1, 2, 3} {
 			check("planar", "eXIf", short(0x11c, v), v == 1 || v == 2)
 		}
-		for _, tag := range []uint16{0x10f, 0x110} {
-			check("camera ASCII", "eXIf", entry(tag, 2, 5, []byte("FAKE\x00"), 26), true)
-			check("camera SHORT", "eXIf", short(tag, 1), false)
-			check("camera high inline", "eXIf", entry(tag, 2, 2, []byte{255, 0}, 0), false)
-			check("camera high external", "eXIf", entry(tag, 2, 6, []byte("FAKE\xff\x00"), 26), false)
+		for _, tag := range []uint16{0x10e, 0x10f, 0x110, 0x131} {
+			check("image ASCII", "eXIf", entry(tag, 2, 5, []byte("FAKE\x00"), 26), true)
+			check("image SHORT", "eXIf", short(tag, 1), false)
+			check("image high inline", "eXIf", entry(tag, 2, 2, []byte{255, 0}, 0), false)
+			check("image high external", "eXIf", entry(tag, 2, 6, []byte("FAKE\xff\x00"), 26), false)
 		}
 		check("binary private", "eXIf", entry(0xc342, 7, 5, []byte("FAKE\xff"), 26), true)
 		for _, samples := range []uint16{1, 2, 3, 4} {
@@ -325,12 +325,42 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 			return append(d, bytes.Join(values, nil)...)
 		}
 		zero := make([]byte, 8)
+		check("focal length", "eXIf", child(rational(0x920a, res)), true)
+		check("focal length type", "eXIf", child(ascii(0x920a)), false)
+		check("focal length count", "eXIf", child(rational(0x920a, res, res)), false)
+		check("focal length denominator", "eXIf", child(rational(0x920a, zero)), false)
+		check("tag outside Exif", "eXIf", ascii(0x920a), true)
+		check("altitude reference", "eXIf", gps(entry(5, 1, 1, []byte{1}, 0)), true)
+		check("altitude reference SHORT", "eXIf", gps(short(5, 1)), false)
+		check("altitude reference count", "eXIf", gps(entry(5, 1, 2, []byte{0, 1}, 0)), false)
+		check("altitude", "eXIf", gps(rational(6, res)), true)
+		check("altitude denominator", "eXIf", gps(rational(6, zero)), false)
+		check("altitude type", "eXIf", gps(short(6, 1)), false)
+		check("tag outside GPS", "eXIf", short(6, 1), true)
 		check("FNumber", "eXIf", child(rational(0x829d, res)), true)
 		check("FNumber type", "eXIf", child(ascii(0x829d)), false)
 		check("FNumber denominator", "eXIf", child(rational(0x829d, zero)), false)
+		fraction := func(num, den uint32) []byte {
+			v := make([]byte, 8)
+			order.PutUint32(v, num)
+			order.PutUint32(v[4:], den)
+			return v
+		}
 		for _, tag := range []uint16{2, 4} {
-			unit := make([]byte, 8)
-			order.PutUint32(unit[4:], 1)
+			unit := fraction(0, 1)
+			maxDeg := uint32(90)
+			if tag == 4 {
+				maxDeg = 180
+			}
+			limit := fraction(maxDeg, 1)
+			check("GPS limit", "eXIf", gps(rational(tag, limit, unit, unit)), true)
+			check("GPS degrees out of range", "eXIf", gps(rational(tag, fraction(maxDeg+1, 1), unit, unit)), false)
+			check("GPS minutes out of range", "eXIf", gps(rational(tag, unit, fraction(120, 2), unit)), false)
+			check("GPS seconds out of range", "eXIf", gps(rational(tag, unit, unit, fraction(60, 1))), false)
+			half := fraction(2*maxDeg-1, 2)
+			check("GPS fractional boundary", "eXIf", gps(rational(tag, half, fraction(30, 1), unit)), true)
+			check("GPS total exceeds limit", "eXIf", gps(rational(tag, half, fraction(30, 1), fraction(1, 0xffffffff))), false)
+			check("GPS large denominators", "eXIf", gps(rational(tag, limit, fraction(0, 0xffffffff), unit)), true)
 			check("GPS coordinate", "eXIf", gps(rational(tag, res, unit, unit)), true)
 			check("GPS coordinate SHORT", "eXIf", gps(short(tag, 0)), false)
 			check("GPS coordinate count", "eXIf", gps(rational(tag, unit)), false)

@@ -27,10 +27,11 @@ func glyphPixels(r rune) int {
 	switch {
 	case unicode.Is(unicode.Mn, r) || r == 0x200d:
 		return 0
-	case r >= 'Ǆ' && r <= 'ǌ' || r >= 'Ǳ' && r <= 'ǳ' || strings.ContainsRune("₨⋘⋙⨌", r):
+	case r >= 'Ǆ' && r <= 'ǌ' || r >= 'Ǳ' && r <= 'ǳ' || strings.ContainsRune("₨⋘⋙⨌℻", r):
 		// Digraphs and compound symbols may span considerably more than one em.
 		return 21
-	case r >= 0x20a0 && r <= 0x20cf || strings.ContainsRune("ŴŵǢǣǼǽǶʤ⁓⁘⁙", r) ||
+	case r >= 0x20a0 && r <= 0x20cf || r >= 'Ẁ' && r <= 'ẉ' ||
+		strings.ContainsRune("ŴŵǢǣǼǽǶƜƢɯɰɱʣʤʥ⁓⁗⁘⁙", r) ||
 		unicode.IsUpper(r) && (unicode.Is(unicode.Greek, r) || unicode.Is(unicode.Coptic, r)):
 		return 16
 	case r == '\u2e3a': // two-em dash
@@ -73,51 +74,66 @@ func glyphPixels(r rune) int {
 	}
 }
 
-// Keep fractional advances until the entire segment is measured. Rounding
-// each digit up to 8 px can turn two short words into two separate lines.
-func linePixels(s string, width int, head bool) int {
-	quarters, flowAdjustment := 0, 0
+// Keep hundredths of a pixel until the line is packed. These advances are
+// based on Arial 10 and Calc PDF word bounds at 96 dpi. Column margins
+// (glyphPixels) must not accumulate across all the words in a line.
+const lineScale = 100
+
+func segmentWidth(s string, width int, head bool) int {
+	advance, flowAdjustment := 0, 0
 	for _, r := range s {
 		switch {
-		case r >= '0' && r <= '9':
-			quarters += 30
+		case r >= '0' && r <= '9' || r == 'a':
+			advance += 738
 		case strings.ContainsRune("ABEKPSVXY", r):
-			quarters += 36
-		case strings.ContainsRune("WŴ", r):
-			quarters += 51
-		case r == 'M' || r == 'm':
-			quarters += 45
+			advance += 900
+		case strings.ContainsRune("CDHNU", r):
+			advance += 960
+		case strings.ContainsRune("GOQ", r):
+			advance += 1030
+		case r == 'F' || r == 'T':
+			advance += 815
+		case r == 'W' || r == 'Ŵ' || r >= 'Ẁ' && r <= 'Ẉ' && unicode.IsUpper(r):
+			advance += 1250
+		case strings.ContainsRune("Mmɯɰɱ", r):
+			advance += 1100
+		case r == 'x':
+			advance += 665
 		case r == 'Ж':
-			quarters += 50
+			advance += 1250
+		case r == 'Ю':
+			advance += 1340
 		case r >= 0x2208 && r <= 0x220d || r >= 0x2295 && r <= 0x229f || strings.ContainsRune("↤↦⇄⇆⇌", r):
-			quarters += 48
+			advance += 1150
+			flowAdjustment += 50
 		case r == '↑' || r == '↓':
-			quarters += 34
+			advance += 665
+			flowAdjustment += 185
 		case r == '✓':
-			quarters += 46
+			advance += 1110
+			flowAdjustment += 40
 		case r == '←' || r == '→':
-			quarters += 53
-			flowAdjustment--
+			advance += 1325
+			flowAdjustment -= 25
 		case r >= 'А' && r <= 'Я':
-			quarters += 52
+			advance += 1300
 		case unicode.Is(unicode.Han, r):
-			quarters += 56
-			flowAdjustment += 4
+			advance += 1330
+			flowAdjustment += 170
 		default:
-			quarters += glyphPixels(r) * 4
+			advance += glyphPixels(r) * lineScale
 		}
 	}
 	weight := 10
 	if head {
 		weight = 11
 	}
-	// A run wider than the whole column flows across lines. Retain
-	// the continuous-run estimates (13 px for arrows and 15 px for
-	// Han with taller fallback fonts) when no word boundary can help.
-	if quarters*weight > width*40 {
-		quarters += flowAdjustment
+	// Long unbroken symbol runs use separate estimates for fallback
+	// fonts and the space lost at a character break on each line.
+	if advance*weight > width*10 {
+		advance += flowAdjustment
 	}
-	return (quarters*weight + 39) / 40
+	return (advance*weight + 9) / 10
 }
 
 // A space disappears at a line break. A hyphen or slash stays on the
@@ -126,16 +142,19 @@ func wrappedLines(c *Cell, width int, head bool) int {
 	if len(c.images) == 0 && !strings.ContainsAny(c.Text, " -/‐–") {
 		return (c.pixels + width - 1) / width
 	}
+	width *= lineScale
 	lines, used := 1, 0
-	space := 4
+	space := 4 * lineScale
 	if head {
-		space = 5
+		space = 5 * lineScale
 	}
 	place := func(segment string, gap int) {
-		w := linePixels(segment, width, head)
-		// After punctuation a long run can start in the remaining
-		// space. A space before a new word offers a clean break.
-		if used > 0 && used+gap+w > width && (gap > 0 || w <= width) {
+		w := segmentWidth(segment, width, head)
+		// A long continuous run may share its first line with a prefix
+		// ending in punctuation. Once a line has wrapped, keep the last
+		// fragment of each run instead of streaming the next one into it.
+		prefix := lines == 1 && gap == 0 && w > width
+		if used > 0 && used+gap+w > width && !prefix {
 			lines++
 			used = 0
 		}
