@@ -104,6 +104,12 @@ func glyphPixels(r rune) int {
 		return 4
 	case strings.ContainsRune("frt-/()[]", r):
 		return 6
+	// Some fallback faces exceed one em even in regular weight.
+	case unicode.Is(unicode.Tibetan, r) || unicode.Is(unicode.Ogham, r):
+		return 22
+	case unicode.Is(unicode.Ethiopic, r) || unicode.Is(unicode.Lao, r) ||
+		unicode.Is(unicode.Thai, r) || strings.ContainsRune("ƕƯȹϣ", r):
+		return 16
 	case r > 127 || unicode.IsUpper(r):
 		return 10
 	default:
@@ -127,14 +133,22 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		return regular
 	}
 	if regular, bold := fallbackWidths(r); regular > 0 {
+		// At slash boundaries the 1% discount in the regular fallback
+		// table can hide a whole line. Use the measured Tifinagh advance.
+		if unicode.Is(unicode.Tifinagh, r) {
+			regular = (regular*100 + 49) / 99
+		}
 		return weight(regular, bold), 0
 	}
 	switch r {
-	case 'a', 'e', '_', '#', '$', '£', '¥', '€', 'ą', 'а', 'е', '–', '§', 'à', 'á', 'â', 'ã', 'ä', 'å', 'è', 'é', 'ê', 'ë':
+	case '«', '»', '‒', 'ё', 'a', 'e', '_', '#', '$', 'ą', 'а', 'е', '–', '§', 'à', 'á', 'â', 'ã', 'ä', 'å', 'è', 'é', 'ê', 'ë':
 		return weight(738, 742), 0
-	case 'b', 'd', 'g', 'h', 'n', 'o', 'p', 'q', 'u', 'L', 'Ł', '?', 'о', 'ñ', 'ò', 'ó', 'ô', 'õ', 'ö', 'ù', 'ú', 'û', 'ü':
+	case '£', '¥', '€':
+		// Repeated currency symbols fit slightly more tightly in Calc.
+		return weight(722, 742), 0
+	case 'η', 'р', 'b', 'd', 'g', 'h', 'n', 'o', 'p', 'q', 'u', 'L', 'Ł', '?', 'о', 'ñ', 'ò', 'ó', 'ô', 'õ', 'ö', 'ù', 'ú', 'û', 'ü':
 		return weight(738, 815), 0
-	case 'c', 'J', 'k', 's', 'v', 'x', 'y', 'š', 'ć', 'λ', 'γ', 'κ', 'ν', 'с', 'ç', 'ý', 'ÿ':
+	case 'у', 'c', 'J', 'k', 's', 'v', 'x', 'y', 'š', 'ć', 'λ', 'γ', 'κ', 'ν', 'с', 'ç', 'ý', 'ÿ':
 		return weight(665, 742), 0
 	case 'z':
 		return 665, 0
@@ -162,7 +176,7 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		return 960, 0
 	case 'w':
 		return weight(960, 1040), 0
-	case 'G', 'O', 'Q', 'Ø', 'Ο', 'Ö', 'О':
+	case 'Ő', 'G', 'O', 'Q', 'Ø', 'Ο', 'Ö', 'О':
 		return 1030, 0
 	case 'F', 'T', 'Z', 'ß', 'Ż', 'ø', 'Т', '¿', '∆':
 		return 815, 0
@@ -194,11 +208,11 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		return 950, 0
 	case '♠':
 		return 708, 0
-	case '★':
+	case '★', '☆', '♡':
 		return 1199, 0
 	case '♥':
 		return 791, 0
-	case 'и':
+	case 'и', 'й':
 		return weight(744, 819), 0
 	case 'в':
 		return weight(708, 819), 0
@@ -234,6 +248,52 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		return weight(738, 725), 0
 	case 'σ':
 		return weight(825, 913), 0
+	case '∑':
+		return 950, 0
+	case '∫':
+		return 364, 0
+	case '◆':
+		return 1026, 0
+	case '“', '”':
+		return weight(444, 667), 0
+	case '‘', '’':
+		return weight(296, 370), 0
+	case '²', '³':
+		return 444, 0
+	case 'ℓ':
+		return weight(431, 651), 0
+	case 'τ':
+		return weight(527, 595), 0
+	case 'ζ':
+		return weight(587, 614), 0
+	case 'ρ':
+		return weight(758, 824), 0
+	case 'ψ':
+		return weight(950, 1005), 0
+	case 'ξ':
+		return weight(596, 594), 0
+	case 'Γ':
+		return weight(734, 802), 0
+	case 'Σ':
+		return weight(824, 800), 0
+	case 'д', 'л':
+		return weight(778, 847), 0
+	case 'з':
+		return weight(611, 663), 0
+	case 'б':
+		return weight(760, 823), 0
+	case 'к':
+		return weight(583, 667), 0
+	case 'п':
+		return weight(722, 806), 0
+	case 'н':
+		return weight(736, 806), 0
+	case 'ч':
+		return weight(694, 774), 0
+	case 'ж':
+		return weight(891, 945), 0
+	case 'г':
+		return weight(486, 555), 0
 	case 'Ɱ':
 		return weight(1200, 1260), 0
 	case 'Խ':
@@ -260,8 +320,10 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		advance, flowAdjustment = 1220, 80
 	case r == 'Ю':
 		advance = 1340
+	case r >= '①' && r <= '⑳':
+		return weight(1199, 1132), 0
 	case r >= 0x2208 && r <= 0x220d:
-		advance, flowAdjustment = 1150, 50
+		advance, flowAdjustment = 1155, 45
 	case r >= 0x2295 && r <= 0x229f || strings.ContainsRune("↤↦⇄⇆⇌", r):
 		advance, flowAdjustment = 1110, 90
 	case r == '↑' || r == '↓':

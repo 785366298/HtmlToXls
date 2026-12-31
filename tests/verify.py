@@ -258,7 +258,8 @@ extended.extend("FAKE-"+g*41 for g in "ᐫᐮᑃᓊᓜᓨᔞᔡᘵᘻᙜᲓḿ�
 # Compare the complete 32-glyph set, including partially clipped tails.
 extended.extend("FAKE-"+g*42 for g in "ᢻᢼᣀᣂᣆᣋᣌᣍᣏᣐႠႣႧႫႭႰႳႴᎤᎲᎺᏊᏪᏬ֍֎ᐫᐮᲓᵯ中A")
 # Keep all 25 audit glyphs in both weights, reusing existing controls.
-for glyph in "⳪⳼ⴱⴲⴼⵀⵁⵋⵔⵕⵙⵚ⸭ᢻᐮᣆᎺ֍Ⴇ⸎ⱮᲓᙱ中A":
+for glyph in ("⳪⳼ⴱⴲⴼⵀⵁⵋⵔⵕⵙⵚ⸭ᢻᐮᣆᎺ֍Ⴇ⸎ⱮᲓᙱ中A"
+              "ƕƯȹϣฌໜ༄࿐ሔመሜሠኈኰጠᎈᚃᚎᚘæμ"):
     prefix = "FAKE-"+glyph*42
     if prefix not in extended:
         extended.append(prefix)
@@ -439,9 +440,33 @@ for chars, lo, hi in [
             labels.append(((g*n+" ")*23+"N"+g*(n-5)+"-END", 232, 1))
 assert len(labels)-before == 144
 
+# 113 additional space-separated runs with 5, 8, 12 or 13 printed lines.
+before = len(labels)
+for chars, lo, hi in [
+        ("①☆",22,24), ("∑",24,26), ("∫",26,28), ("♡",24,24), ("◆",21,23),
+        ("£€",40,40), ("»",36,38), ("«",35,38), ("‒“”ℓηё",37,39), ("‘’",52,54),
+        ("²",45,47), ("³τ",44,46), ("ζ",42,44), ("ρξбнпр",36,38), ("ψ",29,30),
+        ("Γ",32,34), ("Σ",31,33), ("з",37,39), ("г",41,43), ("ж",25,27),
+        ("дй",35,37), ("к",39,41), ("л",36,37), ("у",40,42), ("ч",38,40)]:
+    for g in chars:
+        for n in range(lo,hi+1):
+            labels.append(((g*n+" ")*23+"N"+g*(n-5)+"-END", 232, 1))
+assert len(labels)-before == 113
+
 # Compare the last letter change at the same font, weight and break
 # boundary on a plain row, above a picture, and across two rows.
 fallback_start = len(labels)
+# Alternate adjacent word lengths at the wrap threshold. For each
+# separator include a single row, a picture, and a two-row merge.
+for g, n, m, sep in [
+        ("ⵀ",24,24,"/"), ("ⴼ",24,25,"/"), ("∈",24,25,"/"), ("Ő",28,29," "),
+        ("Ő",28,28,"/"), ("Ő",28,29,"-"), ("ⵀ",23,23,"/"), ("ⴼ",24,24,"/"),
+        ("∈",24,24,"/"), ("Ő",27,27," ")]:
+    for runs,h,down in [(18,0,1), (18,96,1), (40,0,2)]:
+        prefix = (g*n+sep+g*m+sep)*(runs//2-1)+g*n+sep
+        word_pairs.append(len(labels)+1)
+        labels.extend((prefix+letter+g*m+"-END",h,down) for letter in "NH")
+assert len(labels)-fallback_start == 2*30
 for bold in (False, True):
     if bold:
         head_start = len(labels)
@@ -458,7 +483,7 @@ for bold in (False, True):
             last = g*(n*3//2 if h and bold else n)
             word_pairs.append(len(labels)+1)
             labels.extend(((g*n+sep)*(runs-1)+letter+last+"-END",h,down) for letter in "NH")
-assert len(labels)-fallback_start == 2*(39+42-6)
+assert len(labels)-fallback_start == 2*(30+39+42-6)
 
 # Bold last-word changes must be visible on plain, illustrated and merged rows.
 for g,n,sep in [("r",58," "), ("i",87,"-"), ("f",69,"/"), ("l",87," "), ("fill",19," ")]:

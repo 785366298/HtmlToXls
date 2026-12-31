@@ -106,6 +106,28 @@ func exifFieldOK(parent, tag uint16, typ, count int, value []byte, order binary.
 		}
 	case 0x8769: // Exif
 		switch tag {
+		case 0x8830, 0xa217, 0xa401: // SensitivityType, SensingMethod, CustomRendered.
+			return typ == 3 && count == 1
+		case 0x8831, 0x8832, 0x8833, 0x8834, 0x8835: // ISO speed and recommended exposure.
+			return typ == 4 && count == 1
+		case 0x9101: // ComponentsConfiguration.
+			return typ == 7 && count == 4
+		case 0xa300, 0xa301: // FileSource and SceneType.
+			return typ == 7 && count == 1
+		case 0xa430, 0xa431, 0xa433, 0xa434, 0xa435: // Camera owner and lens identification.
+			return typ == 2
+		case 0xa432: // LensSpecification: focal length range, then minimum F numbers.
+			if typ != 5 || count != 4 {
+				return false
+			}
+			for i := range 4 {
+				v := value[i*8:]
+				// Exif permits 0/0 for an unknown minimum F number.
+				if order.Uint32(v[4:]) == 0 && (i < 2 || order.Uint32(v) != 0) {
+					return false
+				}
+			}
+			return true
 		case 0x829a, 0x829d, 0x9102, 0x9202, 0x9205, 0x9206, 0x920a,
 			0xa20b, 0xa20e, 0xa20f, 0xa215, 0xa404:
 			// ExposureTime, FNumber, CompressedBitsPerPixel, ApertureValue,
@@ -340,6 +362,27 @@ func asciiBytes(value []byte) bool {
 	return true
 }
 
+// An ICC header is followed by the tag count and 12-byte directory
+// entries. Tags may share a payload, but each needs its own valid range
+// including the type signature and reserved bytes.
+func iccDirectoryOK(d []byte) bool {
+	if len(d) < 132 || int(be.Uint32(d)) != len(d) || string(d[36:40]) != "acsp" {
+		return false
+	}
+	count := int(be.Uint32(d[128:]))
+	if count == 0 || count > (len(d)-132)/12 {
+		return false
+	}
+	end := 132 + count*12
+	for pos := 132; pos < end; pos += 12 {
+		offset, size := int(be.Uint32(d[pos+4:])), int(be.Uint32(d[pos+8:]))
+		if offset < end || offset%4 != 0 || size < 8 || offset > len(d)-size {
+			return false
+		}
+	}
+	return true
+}
+
 func checkPNG(d []byte) bool {
 	if len(d) < 45 || string(d[:8]) != "\x89PNG\r\n\x1a\n" {
 		return false
@@ -544,7 +587,7 @@ func checkPNG(d []byte) bool {
 				budget -= len(rest)
 			}
 			if name == "iCCP" {
-				if len(rest) < 128 || int(be.Uint32(rest)) != len(rest) || string(rest[36:40]) != "acsp" {
+				if !iccDirectoryOK(rest) {
 					return false
 				}
 			} else if bytes.IndexByte(rest, 0) >= 0 || name == "iTXt" && !utf8.Valid(rest) {

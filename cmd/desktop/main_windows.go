@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	title   = "HtmlToXls v2.0.11"
+	title   = "HtmlToXls v2.0.12"
 	inputID = 101 + iota
 	outputID
 	openID
@@ -57,30 +57,34 @@ func begin() {
 	if !app.CanStart() {
 		return
 	}
-	force := false
-	if core.ValidOutput(app.Output) {
-		if _, e := os.Stat(app.Output); e == nil {
-			if win(user, "MessageBoxW", hwnd, uintptr(unsafe.Pointer(str("输出文件已存在，确定覆盖？\n"+app.Output))), uintptr(unsafe.Pointer(str(title))), 0x134) != 6 {
-				return
-			}
-			force = true
-		}
+	target, err := core.PrepareOutput(app.Output)
+	if err != nil {
+		app.Fail(err.Error())
+		refresh()
+		return
+	}
+	if target.Exists() && win(user, "MessageBoxW", hwnd, uintptr(unsafe.Pointer(str("输出文件已存在，确定覆盖？\n"+app.Output))), uintptr(unsafe.Pointer(str(title))), 0x134) != 6 {
+		target.Close()
+		return
 	}
 	if !app.Start() {
+		target.Close()
 		refresh()
 		return
 	}
 	refresh()
 	if win(user, "SetTimer", hwnd, 1, 150, 0) == 0 {
+		target.Close()
 		app.Finish(app.Job, core.Report{}, os.ErrInvalid)
 		refresh()
 		return
 	}
-	go func(h, id uintptr, in, out string, overwrite bool) {
+	go func(h, id uintptr, in string) {
+		defer target.Close()
 		send := func(u update) { events <- u; post.Call(h, updateMessage, id, 0) }
-		report, err := core.Convert(in, out, overwrite, func(phase string) { send(update{job: id, phase: phase}) })
+		report, err := target.Convert(in, target.Exists(), func(phase string) { send(update{job: id, phase: phase}) })
 		send(update{job: id, report: report, err: err})
-	}(hwnd, app.Job, app.Input, app.Output, force)
+	}(hwnd, app.Job, app.Input)
 }
 func poll() {
 	for {

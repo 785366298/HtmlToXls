@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"compress/zlib"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
@@ -19,6 +20,15 @@ import (
 	"strings"
 	"testing"
 )
+
+func publish(path string, force bool, write func(io.WriteSeeker) error) error {
+	t, err := PrepareOutput(path)
+	if err != nil {
+		return err
+	}
+	defer t.Close()
+	return t.publish(force, write)
+}
 
 func malformed() []string {
 	return []string{
@@ -229,6 +239,47 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 		t.Helper()
 		checkChunks(name, chunk(kind, data), good)
 	}
+	// All variants have a matching profile length, a complete zlib stream
+	// and a correct PNG CRC. Only the ICC tag table or its payload changes.
+	profile := make([]byte, 284)
+	copy(profile[36:], "acsp")
+	be.PutUint32(profile[128:], 11)
+	for i := 0; i < 11; i++ {
+		pos := 132 + 12*i
+		copy(profile[pos:], fmt.Sprintf("fi%02d", i))
+		be.PutUint32(profile[pos+4:], 264)
+		be.PutUint32(profile[pos+8:], 20)
+	}
+	copy(profile[264:], "XYZ ")
+	icc := func(name string, n int, good bool) {
+		t.Helper()
+		be.PutUint32(profile, uint32(n))
+		var compressed bytes.Buffer
+		compressed.WriteString("FAKE\x00\x00")
+		z := zlib.NewWriter(&compressed)
+		if _, err := z.Write(profile[:n]); err != nil {
+			t.Fatal(err)
+		}
+		if err := z.Close(); err != nil {
+			t.Fatal(err)
+		}
+		check(name, "iCCP", compressed.Bytes(), good)
+	}
+	icc("shared ICC values", len(profile), true)
+	for _, n := range []int{128, 132, 263, 264, 283} {
+		icc(fmt.Sprintf("ICC cut at %d", n), n, false)
+	}
+	for _, bad := range []struct {
+		pos   int
+		value uint32
+	}{
+		{128, 0}, {128, 0xffffffff}, {256, 260}, {256, 265}, {256, 0xfffffffc}, {260, 7}, {260, 0xffffffff},
+	} {
+		saved := be.Uint32(profile[bad.pos:])
+		be.PutUint32(profile[bad.pos:], bad.value)
+		icc(fmt.Sprintf("invalid ICC field at %d", bad.pos), len(profile), false)
+		be.PutUint32(profile[bad.pos:], saved)
+	}
 	for _, order := range []binary.ByteOrder{le, be} {
 		// One TIFF directory entry. Up to four bytes live in the entry itself.
 		entry := func(tag, typ uint16, count uint32, value []byte, offset int) []byte {
@@ -357,6 +408,49 @@ func TestPNGExifAndSuggestedPalette(t *testing.T) {
 			check(name+" count", "eXIf", child(entry(tag, 3, 2, pair, 0)), false)
 			check(name+" outside Exif", "eXIf", ascii(tag), true)
 		}
+		// The 17 additional Exif IFD fields, in both byte orders.
+		for _, tag := range []uint16{0x8830, 0xa217, 0xa401} {
+			name := fmt.Sprintf("%v Exif 0x%04x", order, tag)
+			check(name, "eXIf", child(short(tag, 1)), true)
+			check(name+" LONG", "eXIf", child(entry(tag, 4, 1, pair, 0)), false)
+			check(name+" count", "eXIf", child(entry(tag, 3, 2, pair, 0)), false)
+		}
+		for tag := uint16(0x8831); tag <= 0x8835; tag++ {
+			name := fmt.Sprintf("%v Exif 0x%04x", order, tag)
+			check(name, "eXIf", child(entry(tag, 4, 1, pair, 0)), true)
+			check(name+" SHORT", "eXIf", child(short(tag, 1)), false)
+			field := entry(tag, 4, 2, nil, 0)
+			order.PutUint32(field[18:], 44)
+			check(name+" count", "eXIf", child(append(field, res...)), false)
+		}
+		for _, tag := range []uint16{0x9101, 0xa300, 0xa301} {
+			name := fmt.Sprintf("%v Exif 0x%04x", order, tag)
+			n := uint32(1)
+			if tag == 0x9101 {
+				n = 4
+			}
+			check(name, "eXIf", child(entry(tag, 7, n, pair, 0)), true)
+			check(name+" BYTE", "eXIf", child(entry(tag, 1, n, pair, 0)), false)
+			field := entry(tag, 7, 2*n, pair, 0)
+			if n == 4 {
+				order.PutUint32(field[18:], 44)
+				field = append(field, res...)
+			}
+			check(name+" count", "eXIf", child(field), false)
+		}
+		for _, tag := range []uint16{0xa430, 0xa431, 0xa433, 0xa434, 0xa435} {
+			name := fmt.Sprintf("%v Exif 0x%04x", order, tag)
+			check(name, "eXIf", child(ascii(tag)), true)
+			check(name+" SHORT", "eXIf", child(short(tag, 1)), false)
+		}
+		check("lens", "eXIf", child(rational(0xa432, res, res, res, res)), true)
+		check("lens count", "eXIf", child(rational(0xa432, res)), false)
+		lens := entry(0xa432, 3, 4, nil, 0)
+		order.PutUint32(lens[18:], 44)
+		check("lens type", "eXIf", child(append(lens, res...)), false)
+		check("unknown F numbers", "eXIf", child(rational(0xa432, res, res, zero, zero)), true)
+		check("invalid focal length", "eXIf", child(rational(0xa432, res, zero, res, res)), false)
+		check("lens outside Exif", "eXIf", ascii(0xa432), true)
 		check("flash not fired", "eXIf", child(short(0x9209, 0)), true)
 		check("private Exif", "eXIf", child(ascii(0xcfee)), true)
 		check("focal length", "eXIf", child(rational(0x920a, res)), true)

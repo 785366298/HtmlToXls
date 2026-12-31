@@ -1,0 +1,197 @@
+package core
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func requireOK(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func checkFile(t *testing.T, path, want string) {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	requireOK(t, err)
+	if string(b) != want {
+		t.Fatalf("%s unexpectedly changed (%d bytes)", filepath.Base(path), len(b))
+	}
+}
+
+func noTemps(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	requireOK(t, err)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".htmltoxls-") {
+			t.Fatalf("temporary file left in %s", dir)
+		}
+	}
+}
+
+func TestOutputDirectoryRetarget(t *testing.T) {
+	// Step zero is the interval between a GUI prompt and the worker.
+	for step := 0; step <= 3; step++ {
+		t.Run(fmt.Sprintf("phase%d", step), func(t *testing.T) {
+			dir := t.TempDir()
+			source, dest, alias := filepath.Join(dir, "source"), filepath.Join(dir, "dest"), filepath.Join(dir, "chosen")
+			requireOK(t, os.Mkdir(source, 0700))
+			requireOK(t, os.Mkdir(dest, 0700))
+			requireOK(t, os.Symlink(dest, alias))
+			path, old, out := filepath.Join(source, "FAKE.xls"), filepath.Join(dest, "FAKE.xls"), filepath.Join(alias, "FAKE.xls")
+			src := tableOf("FAKE-input")
+			requireOK(t, os.WriteFile(path, []byte(src), 0600))
+			requireOK(t, os.WriteFile(old, []byte("FAKE-old"), 0600))
+			change := func() {
+				requireOK(t, os.Remove(alias))
+				requireOK(t, os.Symlink(source, alias))
+			}
+			var err error
+			if step == 0 {
+				target, e := PrepareOutput(out)
+				requireOK(t, e)
+				defer target.Close()
+				if !target.Exists() {
+					t.Fatal("absent at confirmation")
+				}
+				change()
+				_, err = target.Convert(path, true, nil)
+			} else {
+				n := 0
+				_, err = Convert(path, out, true, func(string) {
+					n++
+					if n == step {
+						change()
+					}
+				})
+			}
+			if !errors.Is(err, errTargetChanged) {
+				t.Fatal(err)
+			}
+			checkFile(t, path, src)
+			checkFile(t, old, "FAKE-old")
+			noTemps(t, source)
+			noTemps(t, dest)
+		})
+	}
+}
+
+func TestOutputFileChanged(t *testing.T) {
+	for _, mode := range []string{"replaced", "linked-input", "appeared", "appeared-force"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			src, dst := filepath.Join(dir, "input.html"), filepath.Join(dir, "out.xls")
+			content := tableOf("FAKE-input")
+			requireOK(t, os.WriteFile(src, []byte(content), 0600))
+			replace := mode == "replaced" || mode == "linked-input"
+			if replace {
+				requireOK(t, os.WriteFile(dst, []byte("FAKE-old"), 0600))
+			}
+			want := "FAKE-new"
+			n := 0
+			_, err := Convert(src, dst, mode != "appeared", func(string) {
+				n++
+				if n != 3 {
+					return
+				}
+				if replace {
+					requireOK(t, os.Remove(dst))
+				}
+				if mode == "linked-input" {
+					requireOK(t, os.Link(src, dst))
+					want = content
+				} else {
+					requireOK(t, os.WriteFile(dst, []byte(want), 0600))
+				}
+			})
+			if err == nil || n != 3 {
+				t.Fatalf("phase %d: %v", n, err)
+			}
+			checkFile(t, src, content)
+			checkFile(t, dst, want)
+			noTemps(t, dir)
+		})
+	}
+}
+
+func TestMoveDuringWrite(t *testing.T) {
+	for _, force := range []bool{false, true} {
+		for _, failWrite := range []bool{false, true} {
+			t.Run(fmt.Sprintf("force=%t/failWrite=%t", force, failWrite), func(t *testing.T) {
+				parent := t.TempDir()
+				dir, moved := filepath.Join(parent, "chosen"), filepath.Join(parent, "moved")
+				requireOK(t, os.Mkdir(dir, 0700))
+				path := filepath.Join(dir, "out.xls")
+				if force {
+					requireOK(t, os.WriteFile(path, []byte("FAKE-old"), 0600))
+				}
+				injected := errors.New("write interrupted")
+				err := publish(path, force, func(w io.WriteSeeker) error {
+					if _, err := w.Write([]byte("FAKE")); err != nil {
+						return err
+					}
+					requireOK(t, os.Rename(dir, moved))
+					// Recreate the old path with an unrelated file of the same
+					// temporary name. Cleanup must never touch this directory.
+					requireOK(t, os.Mkdir(dir, 0700))
+					requireOK(t, os.WriteFile(w.(*os.File).Name(), []byte("FAKE-other"), 0600))
+					if failWrite {
+						return injected
+					}
+					return nil
+				})
+				want := errTargetChanged
+				if failWrite {
+					want = injected
+				}
+				if !errors.Is(err, want) {
+					t.Fatal(err)
+				}
+				noTemps(t, moved)
+				if force {
+					checkFile(t, filepath.Join(moved, "out.xls"), "FAKE-old")
+				} else if _, err := os.Stat(filepath.Join(moved, "out.xls")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal(err)
+				}
+				files, err := os.ReadDir(dir)
+				requireOK(t, err)
+				if len(files) != 1 {
+					t.Fatalf("replacement directory changed: %v", files)
+				}
+				checkFile(t, filepath.Join(dir, files[0].Name()), "FAKE-other")
+			})
+		}
+	}
+}
+
+func TestReplacedTemporaryFile(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		dir := t.TempDir()
+		dst := filepath.Join(dir, "out.xls")
+		requireOK(t, os.WriteFile(dst, []byte("FAKE-old"), 0600))
+		writeErr := errors.New("injected failure")
+		var name string
+		err := publish(dst, true, func(w io.WriteSeeker) error {
+			name = w.(*os.File).Name()
+			requireOK(t, os.Rename(name, filepath.Join(dir, "moved")))
+			requireOK(t, os.WriteFile(name, []byte("FAKE-other"), 0600))
+			if fail {
+				return writeErr
+			}
+			return nil
+		})
+		if !errors.Is(err, errTempChanged) || !strings.Contains(err.Error(), "清理失败") || fail && !errors.Is(err, writeErr) {
+			t.Fatalf("missing cleanup or write error: %v", err)
+		}
+		checkFile(t, dst, "FAKE-old")
+		checkFile(t, name, "FAKE-other")
+	}
+}
