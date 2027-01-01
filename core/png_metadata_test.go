@@ -7,8 +7,180 @@ import (
 	"fmt"
 	"image"
 	"image/jpeg"
+	"strings"
 	"testing"
 )
+
+func completeStripExif(order binary.ByteOrder, width, height, rows uint32, lengths []uint32) []byte {
+	const ifd0, ifd1 = 8, 26
+	const fields = 9
+	d := make([]byte, ifd1+2+fields*12+4)
+	if order == le {
+		copy(d, "II")
+	} else {
+		copy(d, "MM")
+	}
+	order.PutUint16(d[2:], 42)
+	order.PutUint32(d[4:], ifd0)
+	order.PutUint16(d[ifd0:], 1)
+	order.PutUint16(d[ifd0+2:], 0x112)
+	order.PutUint16(d[ifd0+4:], 3)
+	order.PutUint32(d[ifd0+6:], 1)
+	order.PutUint16(d[ifd0+10:], 1)
+	order.PutUint32(d[ifd0+14:], ifd1)
+	order.PutUint16(d[ifd1:], fields)
+	// LONG arrays follow the directory, then precisely the declared bytes.
+	offsetArray := len(d)
+	lengthArray := offsetArray + 4*len(lengths)
+	if len(lengths) > 1 {
+		d = append(d, make([]byte, 8*len(lengths))...)
+	}
+	payloadAt := len(d)
+	for i, n := range lengths {
+		if len(lengths) > 1 {
+			order.PutUint32(d[offsetArray+4*i:], uint32(len(d)))
+			order.PutUint32(d[lengthArray+4*i:], n)
+		}
+		d = append(d, make([]byte, n)...)
+	}
+	entry := func(i int, tag, typ uint16, count, value uint32) {
+		p := ifd1 + 2 + i*12
+		order.PutUint16(d[p:], tag)
+		order.PutUint16(d[p+2:], typ)
+		order.PutUint32(d[p+4:], count)
+		if typ == 3 {
+			order.PutUint16(d[p+8:], uint16(value))
+		} else {
+			order.PutUint32(d[p+8:], value)
+		}
+	}
+	entry(0, 0x100, 4, 1, width)
+	entry(1, 0x101, 4, 1, height)
+	entry(2, 0x102, 3, 1, 8)
+	entry(3, 0x103, 3, 1, 1)
+	entry(4, 0x106, 3, 1, 1)
+	if len(lengths) == 1 {
+		entry(5, 0x111, 4, 1, uint32(payloadAt))
+	} else {
+		entry(5, 0x111, 4, uint32(len(lengths)), uint32(offsetArray))
+	}
+	entry(6, 0x115, 3, 1, 1)
+	entry(7, 0x116, 4, 1, rows)
+	if len(lengths) == 1 {
+		entry(8, 0x117, 4, 1, lengths[0])
+	} else {
+		entry(8, 0x117, 4, uint32(len(lengths)), uint32(lengthArray))
+	}
+	return d
+}
+
+func TestMalformedPNGDoesNotConsumePixelBudget(t *testing.T) {
+	badHeader := be.AppendUint32(nil, 2000)
+	badHeader = be.AppendUint32(badHeader, 2000)
+	badHeader = append(badHeader, 8, 0, 0, 0, 0)
+	header := append([]byte("\x89PNG\r\n\x1a\n"), chunk("IHDR", badHeader)...)
+	good := singlePixelPNG(t, 0)
+	for _, idat := range [][]byte{nil, chunk("IDAT", pngCompressed(t, []byte{0, 1}))} {
+		// Both a missing IDAT and a truncated raster with valid CRCs.
+		bad := bytes.Join([][]byte{header, idat, chunk("IEND", nil)}, nil)
+		five := strings.Repeat(tagged("png", bad), 5)
+		b := parsed(t, tableOf(five+"<td>"+five+"<td>"+tagged("png", good)+"<td>NEXT"))
+		if b.Report != (Report{Sheets: 1, Rows: 1, Embedded: 1, Media: 1, Broken: 10}) ||
+			b.images != (imageBudget{input: len(good), stored: len(good), pixels: 1}) {
+			t.Fatalf("PNG budget leak: %+v, %+v", b.Report, b.images)
+		}
+		row := b.Sheets[0].Rows[0]
+		if row[0].Text != strings.Repeat("[图片: FAKE…]", 5) || row[1].Text != row[0].Text ||
+			len(row[2].images) != 1 || !bytes.Equal(row[2].images[0].data, good) || row[3].Text != "NEXT" {
+			t.Fatal("wrong placeholder positions or original image")
+		}
+	}
+}
+
+func TestUncompressedThumbnailPayloadLengths(t *testing.T) {
+	p := singlePixelPNG(t, 2)
+	for _, order := range []binary.ByteOrder{le, be} {
+		check := func(name string, data []byte, good bool) {
+			t.Helper()
+			checkPNGChunks(t, fmt.Sprintf("%v %s", order, name), p, chunk("eXIf", data), good)
+		}
+		for _, tc := range []struct {
+			name         string
+			height, rows uint32
+			lengths      []uint32
+			good         bool
+		}{
+			{"exact", 1, 1, []uint32{4}, true},
+			{"short", 1, 1, []uint32{3}, false},
+			{"zero rows", 1, 0, []uint32{4}, false},
+			{"missing strip", 2, 1, []uint32{4}, false},
+			{"short first strip", 2, 1, []uint32{3, 4}, false},
+			{"short last strip", 2, 1, []uint32{4, 2}, false},
+			{"partial last strip", 3, 2, []uint32{8, 4}, true},
+			{"long strip", 2, 0xffffffff, []uint32{8}, true},
+		} {
+			check(tc.name, completeStripExif(order, 4, tc.height, tc.rows, tc.lengths), tc.good)
+		}
+		// 0x0117 is the last field. A missing or shorter length array
+		// must be caught before consulting its second entry.
+		for _, n := range []uint32{0, 1} {
+			d := completeStripExif(order, 4, 2, 1, []uint32{4, 4})
+			if n == 0 {
+				order.PutUint16(d[28+8*12:], 0x0118)
+			} else {
+				order.PutUint32(d[28+8*12+4:], n)
+				order.PutUint32(d[28+8*12+8:], 4)
+			}
+			check("incomplete length array", d, false)
+		}
+		// Omit RowsPerStrip and Compression while keeping the directory
+		// sorted. The sole uncompressed strip must cover both rows.
+		for _, n := range []uint32{7, 8} {
+			d := completeStripExif(order, 4, 2, 1, []uint32{n})
+			order.PutUint16(d[28+3*12:], 0x0104)
+			// Move the strip count entry forward and put a private tag last.
+			copy(d[28+7*12:], d[28+8*12:28+9*12])
+			order.PutUint16(d[28+8*12:], 0xc001)
+			check("default rows", d, n == 8)
+		}
+	}
+}
+
+func TestPackedThumbnailPlanes(t *testing.T) {
+	numbers := func(values ...uint16) exifNumbers {
+		var data []byte
+		for _, v := range values {
+			data = be.AppendUint16(data, v)
+		}
+		return exifNumbers{data, len(values), 2}
+	}
+	// Three pixels per row, two samples at 1 and 8 bits, two rows
+	// per strip. In planar order the second plane starts at strip 3.
+	s := stripLayout{width: 3, height: 3, rows: 2, bits: numbers(1, 8), planar: true}
+	if !s.complete(numbers(2, 1, 6, 3), 2, be) || s.complete(numbers(2, 1, 6, 2), 2, be) ||
+		s.complete(numbers(8, 4), 2, be) {
+		t.Fatal("incorrect per-plane lengths")
+	}
+	s.planar = false
+	if !s.complete(numbers(8, 4), 2, be) || s.complete(numbers(7, 4), 2, be) {
+		t.Fatal("incorrect packed row padding")
+	}
+	// With default 2x2 YCbCr subsampling a 3x3 image uses four groups
+	// of six bytes. The last row and column are padded.
+	s.bits, s.ycbcr = numbers(8, 8, 8), true
+	if !s.complete(numbers(12, 12), 3, be) || s.complete(numbers(12, 11), 3, be) {
+		t.Fatal("incorrect YCbCr grouping")
+	}
+	s.subX, s.subY = 2, 1
+	if !s.complete(numbers(16, 8), 3, be) || s.complete(numbers(16, 7), 3, be) {
+		t.Fatal("incorrect horizontal subsampling")
+	}
+	s.bits = exifNumbers{}
+	s.width, s.height, s.rows = 0xffffffff, 0xffffffff, 0xffffffff
+	if s.complete(numbers(1), 1, be) {
+		t.Fatal("oversized dimensions accepted")
+	}
+}
 
 // A real JPEG starts immediately after IFD1 and ends exactly at the
 // chunk boundary. Every mutation gets its own complete PNG and CRC.
@@ -60,6 +232,12 @@ func TestExifThumbnailRange(t *testing.T) {
 			bad := append(bytes.Clone(d[:56]), tc.payload...)
 			order.PutUint32(bad[48:], uint32(len(tc.payload)))
 			check(tc.name, bad, false)
+			raw := bytes.Join([][]byte{p[:33], chunk("eXIf", bad), p[33:]}, nil)
+			book := Book{}
+			book.image(&Sheet{}, &Cell{}, "data:image/png;base64,"+base64.StdEncoding.EncodeToString(raw), "FAKE")
+			if book.images != (imageBudget{}) || book.Report.Broken != 1 {
+				t.Errorf("%s thumbnail leaked budget: %+v", tc.name, book.images)
+			}
 		}
 		// The 1x1 PNG also costs one pixel. Stop before decoding a
 		// thumbnail that would exceed the cumulative pixel limit.
@@ -69,7 +247,7 @@ func TestExifThumbnailRange(t *testing.T) {
 			cell := Cell{}
 			src := "data:image/png;base64," + base64.StdEncoding.EncodeToString(raw)
 			text := book.image(&Sheet{}, &cell, src, "FAKE")
-			if left == 12 && (book.Report != (Report{Limit: 1}) || text != "[图片: FAKE]" || len(book.media) != 0) ||
+			if left == 12 && (book.Report != (Report{Limit: 1}) || book.images != (imageBudget{pixels: bookPixels - left}) || text != "[图片: FAKE]" || len(book.media) != 0) ||
 				left == 13 && (book.Report.Embedded != 1 || book.images.pixels != bookPixels || text != "") {
 				t.Errorf("remaining pixels %d: %+v, used %d, %q", left, book.Report, book.images.pixels, text)
 			}

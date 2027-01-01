@@ -755,6 +755,7 @@ func TestUnequalWrapBoundaries(t *testing.T) {
 		{"ABKÁ", [3]int{65, 64, 64}, [3]int{60, 60, 59}},
 		{"XEPSVY", [3]int{65, 64, 64}, [3]int{65, 64, 64}},
 		{"CHNÇ", [3]int{60, 60, 59}, [3]int{60, 60, 59}},
+		{"W", [3]int{46, 45, 45}, [3]int{46, 45, 45}},
 		{"α", [3]int{75, 74, 74}, [3]int{71, 70, 69}},
 		{"↑∣", [3]int{87, 86, 85}, [3]int{87, 86, 85}},
 		{"≅", [3]int{52, 51, 50}, [3]int{52, 51, 50}},
@@ -810,6 +811,34 @@ func TestNarrowSpaceTextAndPicture(t *testing.T) {
 			h := float64((anchor[7]-anchor[3])*height) / 256
 			if top < float64(runs*15) || ph == 96 && math.Abs(h-96) > 1 || ph == 232 && h >= 231 {
 				t.Errorf("%d segments, image height %d: top %.2f height %.2f", runs, ph, top, h)
+			}
+		}
+	}
+}
+
+// Exercise mixed runs on either side of the same 582 px boundary that
+// drives both row height and the picture's top edge.
+func TestMixedLatinWrap(t *testing.T) {
+	for _, tc := range []struct {
+		a, b, sep string
+		n, m      int
+		bold      bool
+	}{
+		{"f", "W", " ", 120, 10, false},
+		{"I", "W", " ", 120, 10, false},
+		{"D", "D", "-", 28, 32, false},
+		{"Å", "Å", " ", 30, 35, false},
+		{"É", "É", "/", 30, 34, false},
+		{"Ü", "Ü", "/", 28, 31, true},
+		{"C", "E", " ", 28, 35, true},
+		{"B", "i", "-", 28, 83, true},
+	} {
+		for _, m := range []int{tc.m, tc.m + 1} {
+			a, b := strings.Repeat(tc.a, tc.n), strings.Repeat(tc.b, m)
+			c := Cell{Text: strings.Repeat(a+tc.sep+b+tc.sep, 11) + a + tc.sep + "N" + strings.Repeat(tc.b, m-5) + "-END"}
+			lines := wrappedLines(&c, 582, tc.bold)
+			if m == tc.m && (lines < 12 || lines > 13) || m > tc.m && lines < 23 {
+				t.Errorf("%+v second run %d: %d lines", tc, m, lines)
 			}
 		}
 	}

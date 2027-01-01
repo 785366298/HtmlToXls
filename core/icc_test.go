@@ -63,7 +63,7 @@ func TestPNGICCDirectoryAndCurves(t *testing.T) {
 	copy(profile[252:], "fi00")
 	icc("duplicate signature with shared data", profile, false)
 	copy(profile[252:], "fi10")
-	for i, name := range []string{"rXYZ", "gXYZ", "bXYZ"} {
+	for i, name := range []string{"rXYZ", "gXYZ", "bXYZ", "wtpt"} {
 		pos := 132 + i*12
 		copy(profile[pos:], name)
 		for _, size := range []uint32{4, 8, 12, 16, 19, 20} {
@@ -336,7 +336,7 @@ func TestICCLegacyText(t *testing.T) {
 	}
 }
 
-func TestICCTextTagTypes(t *testing.T) {
+func TestICCTextAndWhitePointTypes(t *testing.T) {
 	p := singlePixelPNG(t, 2)
 	desc := make([]byte, 95)
 	copy(desc, "desc")
@@ -351,15 +351,16 @@ func TestICCTextTagTypes(t *testing.T) {
 	be.PutUint32(mluc[24:], 28)
 	mluc[29] = 'X'
 	for _, version := range []byte{2, 4} {
-		for _, tag := range []string{"desc", "cprt", "priv"} {
+		for _, tag := range []string{"desc", "cprt", "priv", "wtpt"} {
 			for _, data := range [][]byte{
 				[]byte("FAKE\x00\x00\x00\x00"), append([]byte("sf32"), make([]byte, 8)...),
-				append([]byte("XYZ "), make([]byte, 16)...), desc, []byte("text\x00\x00\x00\x00FAKE\x00"), mluc,
+				append([]byte("XYZ "), make([]byte, 16)...), append([]byte("XYZ "), make([]byte, 28)...), desc, []byte("text\x00\x00\x00\x00FAKE\x00"), mluc,
 			} {
 				kind := string(data[:4])
 				profile := testICCProfile(tag, data)
 				profile[8] = version
-				good := tag == "priv" || version == 4 && kind == "mluc" ||
+				good := tag == "priv" || tag == "wtpt" && kind == "XYZ " && len(data) == 20 ||
+					version == 4 && (tag == "desc" || tag == "cprt") && kind == "mluc" ||
 					version == 2 && (tag == "desc" && kind == "desc" || tag == "cprt" && kind == "text")
 				checkICC(t, fmt.Sprintf("v%d %s %s", version, tag, kind), p, profile, good)
 			}

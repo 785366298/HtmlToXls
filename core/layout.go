@@ -231,19 +231,33 @@ func segmentAdvance(r rune, head bool, end byte) (advance, flowAdjustment int) {
 		return weight(1155, 1135), 0
 	case '№':
 		return weight(1430, 1486), 0
-	case 'A', 'B', 'K', 'Á':
+	// Accented capitals use the advances of their base letters.
+	// At 582 px, 60 D's and two hyphens fit, but two slashes don't.
+	case 'A', 'K', 'Á', 'Å', 'À', 'Â', 'Ã', 'Ä':
 		return weight(885, 955), 0
-	case 'X', 'E', 'P', 'S', 'V', 'Y':
+	case 'X', 'E', 'É', 'È', 'Ê', 'Ë', 'P', 'S', 'V', 'Y':
 		return 885, 0
-	case 'C', 'H', 'N', 'Ç':
+	case 'D', 'H', 'N', 'R', 'U', 'Ü', 'Ù':
 		return 955, 0
+	// Mixed bold runs (B with i, C with E) resolve a finer boundary
+	// than consecutive capitals alone.
+	case 'B':
+		return weight(885, 953), 0
+	case 'C', 'Ç':
+		return weight(955, 953), 0
 	case 'W':
+		// In regular text, 120 f or I, a space and 11 W exceed
+		// 582 px. Retained punctuation and bold text use the
+		// tighter advance (45 bold W still fit across two slashes).
+		if !head && end != '/' && end != '-' {
+			return 1252, 0
+		}
 		return 1250, 0
-	case 'Å', 'À', 'Â', 'Ã', 'Ä', 'Δ', 'В':
+	case 'Δ', 'В':
 		return weight(900, 963), 0
-	case 'Ε', 'É', 'È', 'Ê', 'Ë':
+	case 'Ε':
 		return 900, 0
-	case 'D', 'R', 'U', 'Π', 'Я', 'Ñ', 'Ü', 'Ù':
+	case 'Π', 'Я', 'Ñ':
 		return 960, 0
 	case 'w':
 		return weight(960, 1040), 0

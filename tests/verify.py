@@ -1,8 +1,11 @@
 """End-to-end checks using independent CFB/BIFF reads and Calc export."""
 import base64
 import io
+import os
 import posixpath
 import re
+import resource
+import signal
 import sys
 import struct
 import subprocess
@@ -107,6 +110,46 @@ def check_biff(path, n, pics, media):
         store = 16 + struct.unpack_from("<I", payload, 12)[0]
         assert struct.unpack_from("<H", payload, store)[0] >> 4 == media
         return payload
+
+
+def check_redirects():
+    # The workbook fits. Only the redirected log reaches the file size cap.
+    limit = 65536
+
+    def cap():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+
+    with tempfile.TemporaryDirectory(dir=BUILD, prefix="notify-") as temp:
+        src = Path(temp) / "FAKE.html"
+        src.write_text('<table><tr><td>前<img alt="FAKE" src="data:image/png;base64,AAAA">后<td>NEXT</table>',
+                       encoding="utf-8")
+        for name, room in [("control", limit), ("full", 0), ("short", 8)]:
+            log, dest = src.with_name(name+".txt"), src.with_name(name+".xls")
+            log.write_bytes(b" " * (limit-room))
+            with log.open("ab") as stream:
+                result = subprocess.run([CLI, src, dest], preexec_fn=cap, timeout=15,
+                                        stdout=stream, stderr=subprocess.PIPE)
+            message = log.read_bytes()[limit-room:]
+            if name == "control":
+                assert result.returncode == 0 and not result.stderr
+                assert "未嵌入 1" in message.decode() and "损坏 1" in message.decode()
+                check_biff(dest, 1, 0, 0)
+                original, summary = dest.read_bytes(), message
+            else:
+                assert result.returncode == 1 and message == summary[:room], name
+                assert "工作簿已生成" in result.stderr.decode() and result.stderr.endswith(summary)
+                assert dest.read_bytes() == original and not list(Path(temp).glob(".htmltoxls-*"))
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        dest = src.with_name("pipe.xls")
+        with os.fdopen(write_fd, "wb") as closed_pipe:
+            result = subprocess.run([CLI, src, dest], timeout=15, stdout=closed_pipe, stderr=subprocess.PIPE)
+        assert result.returncode == 1 and result.stderr.endswith(summary) and dest.read_bytes() == original
+    print("CLI: 0/8-byte stdout failures and closed pipe returned 1, full counts on stderr, identical workbooks")
+
+
+check_redirects()
 
 
 def calc(files, fmt, *, output=None, timeout=100):
@@ -487,7 +530,7 @@ for runs in (18, 24):
         prefix = (a+" "+b+" ")*(runs//2-1)+a+" "
         labels.extend((prefix+letter+b[5:]+"-END",height,1) for letter in "NH")
 word_pairs.append(len(labels)+1)
-scaled_pages = {len(labels)+1, len(labels)+2}
+scaled_pages = {len(labels)+1: 126, len(labels)+2: 126}
 labels.extend(((a+" "+b+" ")*11+a[:4]+letter+a[7:]+" N"+b[5:]+"-END",232,1) for letter in "NH")
 previous_pairs = len(word_pairs)
 panel_cases = 0
@@ -594,88 +637,133 @@ for g,n,sep in [("r",58," "), ("i",87,"-"), ("f",69,"/"), ("l",87," "), ("fill",
         last = (word*2)[:int(len(word)*1.45)] if h else word[:-5]
         word_pairs.append(len(labels)+1)
         labels.extend(((word+sep)*(runs-1)+letter+last+"-END", h, down) for letter in "NH")
-npics = sum(bool(h) for _,h,_ in labels)
-nrows = sum(down for _,_,down in labels)
-mixed = convert("panels", "".join(f"<table><tr><{'th' if i >= head_start else 'td'} rowspan='{down}'>"+escape(label)+
-                (tag(panels[h]) if h else "")+"<td>NEXT"+"<tr><td>"*(down-1)+"</table>"
-                for i,(label,h,down) in enumerate(labels)), [len(labels),nrows,npics,2,0,0,0,0,0,0])
-payload = check_biff(mixed, len(labels), npics, 2)
-assert all(payload.count(panel) == 1 for panel in panels.values())
-# Check ClientAnchor independently of Calc's rounded drawing extents.
-sheet_no = -1
-scaled_sizes = {}
-for t, val in records(mixed):
-    if t == 0x809 and val[2] == 16:
-        sheet_no += 1
-    elif t == 0x7d and struct.unpack_from("<H", val)[0] == 0:
-        col = (111 * (struct.unpack_from("<H", val, 4)[0] // 256)-1)/15
-    elif t == 0x208:
-        row = struct.unpack_from("<H", val, 6)[0]/15
-    elif t == 0xec and labels[sheet_no][1] == 232:
-        offset = val.index(bytes.fromhex("000010f012000000"))+10
-        c1,dx1,r1,dy1,c2,dx2,r2,dy2 = struct.unpack_from("<8H", val, offset)
-        assert c1 == r1 == c2 == r2 == 0
-        w, h = (dx2-dx1)*col/1024, (dy2-dy1)*row/256
-        if sheet_no+1 in scaled_pages:
-            assert 0 < h < 231 and abs(w-h*96/232) <= 1, (sheet_no+1,w,h)
-            scaled_sizes[sheet_no+1] = (w,h)
-        else:
-            assert max(abs(w-96),abs(h-232)) <= 1, (sheet_no+1,w,h)
-assert scaled_sizes.keys() == scaled_pages
-calc([mixed], "xlsx", timeout=2*large_timeout)
-calc([mixed], "pdf", timeout=2*large_timeout)
-pdf = READ / "panels.pdf"
-pages = pdf_pages(pdf)
-assert len(pages) == len(labels)
-with ZipFile(READ / "panels.xlsx") as z:
-    # All sheets reference the same large string table. Parse it once.
-    strings = shared_strings(z)
-    picture_index = 0
-    for i,((label,target,down),page) in enumerate(zip(labels,pages),1):
-        sheet, values = grid(z,i,strings)
-        assert {k:v for k,v in values.items() if v} == {"A1":label, "B1":"NEXT"}
-        if down > 1:
-            assert sheet.find(".//{*}mergeCell").get("ref") == f"A1:A{down}"
-        assert page_text(page) == label.replace(" ", "")
-        if not target:
-            continue
-        picture_index += 1
-        (_, img, w, h, x, y), = drawings(z,picture_index)
-        expected_w, expected_h = scaled_sizes.get(i, (96,target))
-        assert img.size == (96,target) and max(abs(w-expected_w),abs(h-expected_h)) <= 1, (i,w,h)
-        bottom = max(float(t.get("yMax")) for t in page.findall(".//{*}word") if t.text!="NEXT") * 96/72
-        red, _, blue = render(pdf,i,96).split()
-        mask = ImageChops.subtract(red,blue).point(lambda v: 255 if v>40 else 0)
-        x1,y1,x2,y2 = mask.getbbox()
-        if i in scaled_pages:
-            assert y1 > bottom and max(abs(x2-x1-w), abs(y2-y1-h)) <= 2, (i,bottom,mask.getbbox())
-            continue
-        if target == 232 and i > head_start:
-            # Fit-to-width scales the whole page for the wider bold NEXT.
-            # Measure it from the solid header and its one-pixel grid line,
-            # independently of the picture. XLS and XLSX use unscaled sizes.
-            header = ImageChops.subtract(blue,red).point(lambda v: 255 if v>90 else 0)
-            _, top, _, end = header.getbbox()
-            row_px = float(sheet.find(".//{*}row").get("ht"))*96/72
-            scale = (end-top+1)/row_px
-            assert 0.97 <= scale <= 1.01 and y1 > bottom and y2 < end, (i,scale,bottom,y1,y2)
-            assert max(abs(x2-x1-96*scale), abs(y2-y1-target*scale)) <= 1, (i,scale,mask.getbbox())
-            assert mask.histogram()[255] == (x2-x1)*(y2-y1), i
-            continue
-        assert y1>bottom and abs(x2-x1-96)<=1 and abs(y2-y1-target)<=2, (i,bottom,mask.getbbox())
-        if label in square_controls:
-            assert (x2-x1,y2-y1)==(96,96) and mask.histogram()[255]==96*96, (i,mask.getbbox())
-        elif target == 96:
-            # Fractional drawing endpoints may round a pixel apart at 96 dpi.
-            assert abs(y2-y1-96)<=1 and mask.histogram()[255] >= 95*95, (i,mask.getbbox())
-        else:
-            assert mask.histogram()[255] >= 95*(target-2), (i,mask.getbbox())
-for i in word_pairs:
-    delta = ImageChops.difference(render(pdf,i,144), render(pdf,i+1,144))
-    assert delta.getbbox() and delta.getbbox()[3]-delta.getbbox()[1] >= 12, (i,delta.getbbox())
-    if i > fallback_start:
-        assert sum(delta.convert("L").histogram()[1:]) >= 65, (i,delta.getbbox())
-print(f"Calc mixed: {npics-len(scaled_pages)} full panels (106 restored), {len(scaled_pages)} scaled below text, {len(word_pairs)} visible N/H pairs including merged cells")
+
+def check_panels(stem, labels, head_start, word_pairs, scaled_pages, fallback_start, restored):
+    npics = sum(bool(h) for _,h,_ in labels)
+    nrows = sum(down for _,_,down in labels)
+    mixed = convert(stem, "".join(f"<table><tr><{'th' if i >= head_start else 'td'} rowspan='{down}'>"+escape(label)+
+                    (tag(panels[h]) if h else "")+"<td>NEXT"+"<tr><td>"*(down-1)+"</table>"
+                    for i,(label,h,down) in enumerate(labels)), [len(labels),nrows,npics,2,0,0,0,0,0,0])
+    payload = check_biff(mixed, len(labels), npics, 2)
+    assert all(payload.count(panel) == 1 for panel in panels.values())
+    # Check ClientAnchor independently of Calc's rounded drawing extents.
+    sheet_no = -1
+    scaled_sizes = {}
+    for t, val in records(mixed):
+        if t == 0x809 and val[2] == 16:
+            sheet_no += 1
+        elif t == 0x7d and struct.unpack_from("<H", val)[0] == 0:
+            col = (111 * (struct.unpack_from("<H", val, 4)[0] // 256)-1)/15
+        elif t == 0x208:
+            row = struct.unpack_from("<H", val, 6)[0]/15
+        elif t == 0xec and labels[sheet_no][1] == 232:
+            offset = val.index(bytes.fromhex("000010f012000000"))+10
+            c1,dx1,r1,dy1,c2,dx2,r2,dy2 = struct.unpack_from("<8H", val, offset)
+            assert c1 == r1 == c2 == r2 == 0
+            w, h = (dx2-dx1)*col/1024, (dy2-dy1)*row/256
+            if sheet_no+1 in scaled_pages:
+                # Quantized horizontal and vertical edges must each match
+                # the intended scale before either axis was rounded.
+                target = scaled_pages[sheet_no+1]
+                assert 0 < h < 231 and max(abs(w-target*96/232), abs(h-target)) <= 1, (sheet_no+1,w,h)
+                scaled_sizes[sheet_no+1] = (w,h)
+            else:
+                assert max(abs(w-96),abs(h-232)) <= 1, (sheet_no+1,w,h)
+    assert scaled_sizes.keys() == scaled_pages.keys()
+    calc([mixed], "xlsx", timeout=2*large_timeout)
+    calc([mixed], "pdf", timeout=2*large_timeout)
+    pdf = READ / (stem+".pdf")
+    pages = pdf_pages(pdf)
+    assert len(pages) == len(labels)
+    with ZipFile(READ / (stem+".xlsx")) as z:
+        # All sheets reference the same large string table. Parse it once.
+        strings = shared_strings(z)
+        picture_index = 0
+        for i,((label,target,down),page) in enumerate(zip(labels,pages),1):
+            sheet, values = grid(z,i,strings)
+            assert {k:v for k,v in values.items() if v} == {"A1":label, "B1":"NEXT"}
+            if down > 1:
+                assert sheet.find(".//{*}mergeCell").get("ref") == f"A1:A{down}"
+            assert page_text(page) == label.replace(" ", "")
+            if not target:
+                continue
+            picture_index += 1
+            (_, img, w, h, x, y), = drawings(z,picture_index)
+            expected_w, expected_h = scaled_sizes.get(i, (96,target))
+            assert img.size == (96,target) and max(abs(w-expected_w),abs(h-expected_h)) <= 1, (i,w,h)
+            bottom = max(float(t.get("yMax")) for t in page.findall(".//{*}word") if t.text!="NEXT") * 96/72
+            red, _, blue = render(pdf,i,96).split()
+            mask = ImageChops.subtract(red,blue).point(lambda v: 255 if v>40 else 0)
+            x1,y1,x2,y2 = mask.getbbox()
+            if i in scaled_pages:
+                assert y1 > bottom and max(abs(x2-x1-w), abs(y2-y1-h)) <= 2, (i,bottom,mask.getbbox())
+                continue
+            if target == 232 and i > head_start:
+                # Fit-to-width scales the whole page for the wider bold NEXT.
+                # Measure it from the solid header and its one-pixel grid line,
+                # independently of the picture. XLS and XLSX use unscaled sizes.
+                header = ImageChops.subtract(blue,red).point(lambda v: 255 if v>90 else 0)
+                _, top, _, end = header.getbbox()
+                row_px = float(sheet.find(".//{*}row").get("ht"))*96/72
+                scale = (end-top+1)/row_px
+                assert 0.97 <= scale <= 1.01 and y1 > bottom and y2 < end, (i,scale,bottom,y1,y2)
+                assert max(abs(x2-x1-96*scale), abs(y2-y1-target*scale)) <= 1, (i,scale,mask.getbbox())
+                assert mask.histogram()[255] == (x2-x1)*(y2-y1), i
+                continue
+            assert y1>bottom and abs(x2-x1-96)<=1 and abs(y2-y1-target)<=2, (i,bottom,mask.getbbox())
+            if label in square_controls:
+                assert (x2-x1,y2-y1)==(96,96) and mask.histogram()[255]==96*96, (i,mask.getbbox())
+            elif target == 96:
+                # Fractional drawing endpoints may round a pixel apart at 96 dpi.
+                assert abs(y2-y1-96)<=1 and mask.histogram()[255] >= 95*95, (i,mask.getbbox())
+            else:
+                assert mask.histogram()[255] >= 95*(target-2), (i,mask.getbbox())
+    for i in word_pairs:
+        delta = ImageChops.difference(render(pdf,i,144), render(pdf,i+1,144))
+        assert delta.getbbox() and delta.getbbox()[3]-delta.getbbox()[1] >= 12, (i,delta.getbbox())
+        if i > fallback_start:
+            assert sum(delta.convert("L").histogram()[1:]) >= 65, (i,delta.getbbox())
+    print(f"Calc {stem}: {npics-len(scaled_pages)} full panels ({restored} restored), "
+          f"{len(scaled_pages)} scaled below text, {len(word_pairs)} visible N/H pairs")
+
+
+check_panels("panels", labels, head_start, word_pairs, scaled_pages, fallback_start, 106)
+
+# Keep each workbook below the 1,000-image limit.
+labels, word_pairs, scaled_pages = [], [], {}
+# At this boundary the last N/H was clipped on plain rows and fell
+# directly behind the image on both square and tall illustrated rows.
+for g in "fI":
+    for runs, height in [(18, 0), (18, 96), (18, 232), (24, 96), (24, 232)]:
+        word_pairs.append(len(labels)+1)
+        if height == 232:
+            # 17 or 23 lines at 16 px plus 6 px leading and 8 px margins.
+            room = 511 - 8 - 6 - (runs-1)*16
+            scaled_pages.update({len(labels)+1: room, len(labels)+2: room})
+        prefix = (g*120+" "+"W"*11+" ")*(runs//2-1)
+        for letter in "NH":
+            tail = g*4+letter+g*114+" " if height else g*120+" "+letter
+            labels.append((prefix+tail+"W"*6+"-END", height, 1))
+for bold in (False, True):
+    if bold:
+        head_start = len(labels)
+    # These 13 regular and 19 bold labels were printed in 12 or
+    # 13 lines, leaving enough room for the unscaled tall image.
+    extra = [(g, g, 28, 32, "-") for g in "DRÜÙ"]
+    if bold:
+        extra += [(g, g, 28, 31, "/") for g in "DRÜÙ"]
+        extra += [("C", "E", 28, 35, " "), ("B", "i", 28, 83, "-")]
+    for g in "ÅÉÄ":
+        n = 28 if bold and g != "É" else 30
+        space, hyphen, slash = (32, 32, 31) if n == 28 else (35, 34, 33 if bold else 34)
+        extra.extend((g, g, n, m, sep) for sep, m in zip(" -/", (space, hyphen, slash)))
+    assert len(extra) == (19 if bold else 13)
+    for a, b, n, m, sep in extra:
+        label = (a*n+sep+b*m+sep)*11+a*n+sep+"N"+b*(m-5)+"-END"
+        labels.append((label, 232, 1))
+
+assert len(labels) == 52 and len(word_pairs) == 10
+check_panels("mixed-width", labels, head_start, word_pairs, scaled_pages, 0, 32)
 
 # Mixed progressive/sequential streams with several subsampling factors,
 # component modes and quantization tables. The original JPEG bytes must survive.

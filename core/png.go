@@ -107,6 +107,82 @@ func (a exifNumbers) at(i int, order binary.ByteOrder) uint32 {
 	return order.Uint32(b)
 }
 
+// TIFF rows are byte-aligned independently. Separate sample planes have
+// their own strip sequences, each with a possibly shorter final strip.
+type stripLayout struct {
+	width, height, rows uint32
+	bits                exifNumbers
+	compression         uint16
+	planar, ycbcr       bool
+	subX, subY          uint64
+}
+
+// Only infer sizes for uncompressed data with known dimensions. TIFF
+// defaults to one strip per plane and one bit per sample.
+func (s stripLayout) complete(lengths exifNumbers, samples int, order binary.ByteOrder) bool {
+	if s.compression > 1 || s.height == 0 || s.width == 0 {
+		return true
+	}
+	rows := uint64(s.rows)
+	if rows == 0 {
+		rows = uint64(s.height)
+	}
+	perPlane := (uint64(s.height) + rows - 1) / rows
+	planes := 1
+	if s.planar {
+		planes = samples
+	}
+	if perPlane*uint64(planes) != uint64(lengths.count) {
+		return false
+	}
+	depth := func(i int) uint64 {
+		if s.bits.count == 0 {
+			return 1
+		}
+		return uint64(s.bits.at(i, order))
+	}
+	// Uncompressed YCbCr defaults to a 2x2 group of luma samples
+	// sharing one Cb and one Cr. Edge groups are padded to full size.
+	x, y := uint64(1), uint64(1)
+	if s.ycbcr && samples == 3 {
+		x, y = s.subX, s.subY
+		if x == 0 {
+			x, y = 2, 2
+		}
+	}
+	for plane := range planes {
+		var bits uint64
+		wide, high := x, y
+		if s.planar {
+			bits = depth(plane)
+			if plane == 0 {
+				wide, high = 1, 1 // Full-resolution luma.
+			}
+		} else if x*y > 1 {
+			bits = x*y*depth(0) + depth(1) + depth(2)
+		} else if s.bits.count == 0 {
+			bits = uint64(samples)
+		} else {
+			for i := range samples {
+				bits += depth(i)
+			}
+		}
+		// Width is a LONG, samples and depths are SHORTs. Avoid a
+		// second multiplication by a potentially full-width row count.
+		groups := (uint64(s.width) + wide - 1) / wide
+		rowBytes := (groups*bits + 7) / 8
+		for k := range perPlane {
+			n := min(rows, uint64(s.height)-k*rows)
+			groupRows := (n + high - 1) / high
+			index := int(uint64(plane)*perPlane + k)
+			if uint64(lengths.at(index, order))/groupRows < rowBytes {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // The field's own storage and the byte range it points to are distinct.
 func exifThumbnailOK(offset, length uint32, total int) bool {
 	return offset >= 8 && length != 0 && uint64(offset)+uint64(length) <= uint64(total)
@@ -139,7 +215,7 @@ func exifFieldOK(parent, tag uint16, typ, count int, value []byte, order binary.
 	switch parent {
 	case 0:
 		switch tag {
-		case 0x0100, 0x0101: // ImageWidth, ImageLength
+		case 0x0100, 0x0101, 0x0116: // ImageWidth, ImageLength, RowsPerStrip
 			return dimension()
 		case 0x0102: // BitsPerSample, one positive SHORT per sample
 			if typ != 3 || count > 65535 {
@@ -348,6 +424,7 @@ func (p *pngInfo) exifOK(d []byte) bool {
 		var thumbnailOffset, thumbnailLength uint32
 		hasThumbnailField := false
 		var stripOffsets, stripLengths exifNumbers
+		var layout stripLayout
 		for j := 0; j < n; j++ {
 			tag, typ := order.Uint16(d[pos:]), int(order.Uint16(d[pos+2:]))
 			if j > 0 && tag <= previous || typ == 0 || typ >= len(sizes) {
@@ -380,7 +457,32 @@ func (p *pngInfo) exifOK(d []byte) bool {
 				return false
 			}
 			if thumbnail {
+				values := exifNumbers{d[at : at+size], count, sizes[typ]}
 				switch tag {
+				case 0x0100:
+					layout.width = values.at(0, order)
+				case 0x0101:
+					layout.height = values.at(0, order)
+				case 0x0116:
+					layout.rows = values.at(0, order)
+				case 0x0102:
+					layout.bits = values
+				case 0x0103:
+					layout.compression = order.Uint16(d[at:])
+				case 0x0106:
+					layout.ycbcr = order.Uint16(d[at:]) == 6
+				case 0x0212: // YCbCrSubSampling
+					if typ != 3 || count != 2 {
+						return false
+					}
+					layout.subX, layout.subY = uint64(values.at(0, order)), uint64(values.at(1, order))
+					for _, factor := range []uint64{layout.subX, layout.subY} {
+						if factor != 1 && factor != 2 && factor != 4 {
+							return false
+						}
+					}
+				case 0x011c:
+					layout.planar = order.Uint16(d[at:]) == 2
 				case 0x0201, 0x0202: // JPEGInterchangeFormat, JPEGInterchangeFormatLength
 					if typ != 4 || count != 1 {
 						return false
@@ -395,7 +497,6 @@ func (p *pngInfo) exifOK(d []byte) bool {
 					if typ != 3 && typ != 4 {
 						return false
 					}
-					values := exifNumbers{d[at : at+size], count, sizes[typ]}
 					if tag == 0x0111 {
 						stripOffsets = values
 					} else {
@@ -451,14 +552,6 @@ func (p *pngInfo) exifOK(d []byte) bool {
 		if stripOffsets.count != stripLengths.count || stripOffsets.count > remainingStrips {
 			return false
 		}
-		remainingStrips -= stripOffsets.count
-		for i := range stripOffsets.count {
-			start, length := stripOffsets.at(i, order), stripLengths.at(i, order)
-			if !exifThumbnailOK(start, length, len(d)) {
-				return false
-			}
-			regions = append(regions, region{start: int(start), end: int(start) + int(length)})
-		}
 		// Either field can describe the channel count on its own. If
 		// present, both must agree and RGB needs at least three channels.
 		if bitDepths != 0 && samples != 0 && bitDepths != samples {
@@ -466,6 +559,18 @@ func (p *pngInfo) exifOK(d []byte) bool {
 		}
 		if channels := max(bitDepths, samples); rgb && channels != 0 && channels < 3 {
 			return false
+		}
+		if (stripOffsets.count != 0 || layout.compression == 1) &&
+			!layout.complete(stripLengths, max(1, bitDepths, samples), order) {
+			return false
+		}
+		remainingStrips -= stripOffsets.count
+		for i := range stripOffsets.count {
+			start, length := stripOffsets.at(i, order), stripLengths.at(i, order)
+			if !exifThumbnailOK(start, length, len(d)) {
+				return false
+			}
+			regions = append(regions, region{start: int(start), end: int(start) + int(length)})
 		}
 		if next := offset(pos); next != 0 {
 			queue = append(queue, directory{next, parent, parent == 0})
@@ -759,7 +864,7 @@ func iccDirectoryOK(d []byte, color int) bool {
 			if !(kind == legacy && d[8] != 4 || kind == "mluc" && d[8] != 2) {
 				return false
 			}
-		case "rXYZ", "gXYZ", "bXYZ":
+		case "rXYZ", "gXYZ", "bXYZ", "wtpt": // One XYZ triple per colorant or media white point.
 			if kind != "XYZ " || size != 20 {
 				return false
 			}
@@ -790,7 +895,7 @@ func (p *pngInfo) checkPNG(d []byte) bool {
 	}
 	w, h := int(be.Uint32(d[16:])), int(be.Uint32(d[20:]))
 	depth, color := int(d[24]), int(d[25])
-	if w*h > perPixels || w == 0 || h == 0 || color > 6 || depth > 16 {
+	if w == 0 || h == 0 || w > perPixels/h || color > 6 || depth > 16 {
 		return false
 	}
 	seen := map[string]bool{}

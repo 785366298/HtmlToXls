@@ -55,7 +55,7 @@ def images():
     print("M5 passed. 2 unsupported text drawings, 2 broken GIFs, 2 unchanged PNG conversions.")
 
 
-def panels(stem, expected, *, archive=archive, out=out):
+def panels(stem, expected, *, archive=archive, out=out, intermediate=(17,)):
     src = archive / "layout" / (stem + ".html")
     path, report = convert(stem, src.read_bytes())
     book, old = Book(path), Book(src.with_suffix(".xls"))
@@ -92,7 +92,7 @@ def panels(stem, expected, *, archive=archive, out=out):
                 assert 0 < h < 231 and 0 < ch < 231, i
                 long.append(i)
             else:
-                assert obs[1] == 17, i
+                assert obs[1] in intermediate, i
             emit([i, row["tag"], row["glyph"], row["n"], row["m"], row["sep"], obs[1],
                   w, h, cw, ch, err, gap, int(repair)])
     assert (len(gaps), len(errors), len(fixed), len(long)) == expected

@@ -48,6 +48,7 @@ func (b *imageBudget) reservePixels(n int) bool {
 
 func jpegConfig(data []byte) image.Config {
 	var head jpegState
+	// Read only the frame header until the pixel limits are checked.
 	if head.check(data, true) == nil {
 		return image.Config{}
 	}
@@ -114,7 +115,6 @@ func (b *Book) image(s *Sheet, c *Cell, src, alt string) string {
 	if len(data) > perFile || b.images.input+len(data) > perBook {
 		return skip(&r.Limit)
 	}
-	b.images.input += len(data)
 	isJPEG := kind == "image/jpeg" || kind == "image/jpg"
 	var config image.Config
 	rd := bytes.NewReader(data)
@@ -129,7 +129,11 @@ func (b *Book) image(s *Sheet, c *Cell, src, alt string) string {
 	if err != nil || config.Width <= 0 || config.Height <= 0 {
 		return skip(&r.Broken)
 	}
-	if !b.images.reservePixels(config.Width * config.Height) {
+	// Check limits before allocating decoder buffers. Hold the charges
+	// locally until the entire image (including every thumbnail) is valid.
+	budget := b.images
+	budget.input += len(data)
+	if !budget.reservePixels(config.Width * config.Height) {
 		return skip(&r.Limit)
 	}
 	switch kind {
@@ -143,7 +147,7 @@ func (b *Book) image(s *Sheet, c *Cell, src, alt string) string {
 			if cfg.Width == 0 {
 				return skip(&r.Broken)
 			}
-			if !b.images.reservePixels(cfg.Width * cfg.Height) {
+			if !budget.reservePixels(cfg.Width * cfg.Height) {
 				return skip(&r.Limit)
 			}
 			if !validJPEG(thumb) {
@@ -152,13 +156,15 @@ func (b *Book) image(s *Sheet, c *Cell, src, alt string) string {
 		}
 		_, err = png.Decode(bytes.NewReader(data))
 	case "image/gif":
-		frame, status := checkGIF(data, &b.images)
+		frame, status := checkGIF(data, &budget)
 		switch status {
 		case gifBroken:
 			return skip(&r.Broken)
 		case gifLimit:
 			return skip(&r.Limit)
 		case gifUnsupported:
+			// A valid multi-frame GIF has already been decoded and checked.
+			b.images = budget
 			return skip(&r.Unsupported)
 		}
 		var im image.Image
@@ -188,6 +194,7 @@ func (b *Book) image(s *Sheet, c *Cell, src, alt string) string {
 	if err != nil {
 		return skip(&r.Broken)
 	}
+	b.images = budget
 	if len(data) > perFile {
 		return skip(&r.Limit)
 	}

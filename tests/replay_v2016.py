@@ -27,7 +27,7 @@ def images():
     print("M1–M3 passed. 28 placeholders with no media, object or anchor and 8 intact originals.", dict(counts))
 
 
-def narrow(stem, pairs):
+def narrow(stem, pairs, *, archive=archive, out=out):
     src = archive / "layout" / (stem+".html")
     path, report = convert(stem, src.read_bytes())
     book, old = Book(path), Book(src.with_suffix(".xls"))
@@ -68,7 +68,7 @@ def narrow(stem, pairs):
             delta = ImageChops.difference(*pics).convert("L")
             pixels = sum(delta.histogram()[1:])
             assert pixels >= 65, (stem, k, pixels)
-            print(f"M4 {stem} {runs} lines, image height {ph}, changed pixels {pixels}, gaps {[round(g,5) for g in gaps]}")
+            print(f"{stem} {runs} lines, image height {ph}, changed pixels {pixels}, gaps {[round(g,5) for g in gaps]}")
 
 
 def layout():

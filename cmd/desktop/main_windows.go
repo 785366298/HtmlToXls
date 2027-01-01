@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	title   = "HtmlToXls v2.0.17"
+	title   = "HtmlToXls v2.0.18"
 	inputID = 101 + iota
 	outputID
 	openID
@@ -220,12 +220,7 @@ func proc(h, msg, w, l uintptr) uintptr {
 func main() {
 	if len(os.Args) > 1 {
 		code, msg := args.Run(os.Args[1:], false)
-		if code == 0 {
-			os.Stdout.WriteString(msg + "\n")
-		} else {
-			os.Stderr.WriteString(msg + "\n")
-		}
-		os.Exit(code)
+		os.Exit(args.Report(code, msg, false, os.Stdout, os.Stderr))
 	}
 	runtime.LockOSThread()
 	instance = win(kernel, "GetModuleHandleW", 0)
