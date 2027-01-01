@@ -422,7 +422,7 @@ func (p *pngInfo) exifOK(d []byte) bool {
 		bitDepths, samples := 0, 0
 		rgb := false
 		var thumbnailOffset, thumbnailLength uint32
-		hasThumbnailField := false
+		hasJPEGField := false
 		var stripOffsets, stripLengths exifNumbers
 		var layout stripLayout
 		for j := 0; j < n; j++ {
@@ -487,7 +487,7 @@ func (p *pngInfo) exifOK(d []byte) bool {
 					if typ != 4 || count != 1 {
 						return false
 					}
-					hasThumbnailField = true
+					hasJPEGField = true
 					if tag == 0x0201 {
 						thumbnailOffset = order.Uint32(d[at:])
 					} else {
@@ -543,7 +543,9 @@ func (p *pngInfo) exifOK(d []byte) bool {
 			}
 			pos += 12
 		}
-		if hasThumbnailField {
+		// JPEG compression requires the pair even if both tags are absent.
+		// Some writers supply a complete JPEG pair without Compression.
+		if hasJPEGField || layout.compression == 6 {
 			if !exifThumbnailOK(thumbnailOffset, thumbnailLength, len(d)) {
 				return false
 			}
@@ -560,8 +562,14 @@ func (p *pngInfo) exifOK(d []byte) bool {
 		if channels := max(bitDepths, samples); rgb && channels != 0 && channels < 3 {
 			return false
 		}
-		if (stripOffsets.count != 0 || layout.compression == 1) &&
-			!layout.complete(stripLengths, max(1, bitDepths, samples), order) {
+		// Equal counts alone also accept two missing arrays. In a thumbnail
+		// IFD, dimensions without a JPEG source imply uncompressed strips
+		// by default. The main IFD describes the PNG and needs no payload.
+		if stripOffsets.count == 0 {
+			if layout.compression == 1 || !hasJPEGField && (layout.width != 0 || layout.height != 0) {
+				return false
+			}
+		} else if !layout.complete(stripLengths, max(1, bitDepths, samples), order) {
 			return false
 		}
 		remainingStrips -= stripOffsets.count
@@ -864,7 +872,9 @@ func iccDirectoryOK(d []byte, color int) bool {
 			if !(kind == legacy && d[8] != 4 || kind == "mluc" && d[8] != 2) {
 				return false
 			}
-		case "rXYZ", "gXYZ", "bXYZ", "wtpt": // One XYZ triple per colorant or media white point.
+		case "rXYZ", "gXYZ", "bXYZ", "wtpt", "bkpt", "lumi":
+			// Colorants, media white/black points and luminance each
+			// require one XYZ triple, including when the data is shared.
 			if kind != "XYZ " || size != 20 {
 				return false
 			}

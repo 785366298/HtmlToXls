@@ -63,7 +63,7 @@ func TestPNGICCDirectoryAndCurves(t *testing.T) {
 	copy(profile[252:], "fi00")
 	icc("duplicate signature with shared data", profile, false)
 	copy(profile[252:], "fi10")
-	for i, name := range []string{"rXYZ", "gXYZ", "bXYZ", "wtpt"} {
+	for i, name := range []string{"rXYZ", "gXYZ", "bXYZ", "wtpt", "bkpt", "lumi"} {
 		pos := 132 + i*12
 		copy(profile[pos:], name)
 		for _, size := range []uint32{4, 8, 12, 16, 19, 20} {
@@ -124,6 +124,12 @@ func TestPNGICCDirectoryAndCurves(t *testing.T) {
 	curve[175] = 1
 	icc("curve reserved byte", curve[:188], false)
 	curve[175] = 0
+	// A valid shared curve cannot also be a black point or luminance.
+	for _, name := range []string{"bkpt", "lumi"} {
+		copy(curve[156:], name)
+		icc(name+" aliases a curve", curve[:188], false)
+	}
+	copy(curve[156:], "bTRC")
 	copy(curve[132:], "kTRC")
 	copy(curve[16:], "GRAY")
 	gray := singlePixelPNG(t, 0)
@@ -336,7 +342,7 @@ func TestICCLegacyText(t *testing.T) {
 	}
 }
 
-func TestICCTextAndWhitePointTypes(t *testing.T) {
+func TestICCTextAndXYZTypes(t *testing.T) {
 	p := singlePixelPNG(t, 2)
 	desc := make([]byte, 95)
 	copy(desc, "desc")
@@ -351,7 +357,7 @@ func TestICCTextAndWhitePointTypes(t *testing.T) {
 	be.PutUint32(mluc[24:], 28)
 	mluc[29] = 'X'
 	for _, version := range []byte{2, 4} {
-		for _, tag := range []string{"desc", "cprt", "priv", "wtpt"} {
+		for _, tag := range []string{"desc", "cprt", "priv", "wtpt", "bkpt", "lumi"} {
 			for _, data := range [][]byte{
 				[]byte("FAKE\x00\x00\x00\x00"), append([]byte("sf32"), make([]byte, 8)...),
 				append([]byte("XYZ "), make([]byte, 16)...), append([]byte("XYZ "), make([]byte, 28)...), desc, []byte("text\x00\x00\x00\x00FAKE\x00"), mluc,
@@ -359,7 +365,7 @@ func TestICCTextAndWhitePointTypes(t *testing.T) {
 				kind := string(data[:4])
 				profile := testICCProfile(tag, data)
 				profile[8] = version
-				good := tag == "priv" || tag == "wtpt" && kind == "XYZ " && len(data) == 20 ||
+				good := tag == "priv" || (tag == "wtpt" || tag == "bkpt" || tag == "lumi") && kind == "XYZ " && len(data) == 20 ||
 					version == 4 && (tag == "desc" || tag == "cprt") && kind == "mluc" ||
 					version == 2 && (tag == "desc" && kind == "desc" || tag == "cprt" && kind == "text")
 				checkICC(t, fmt.Sprintf("v%d %s %s", version, tag, kind), p, profile, good)

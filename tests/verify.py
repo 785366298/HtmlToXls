@@ -695,9 +695,7 @@ def check_panels(stem, labels, head_start, word_pairs, scaled_pages, fallback_st
             red, _, blue = render(pdf,i,96).split()
             mask = ImageChops.subtract(red,blue).point(lambda v: 255 if v>40 else 0)
             x1,y1,x2,y2 = mask.getbbox()
-            if i in scaled_pages:
-                assert y1 > bottom and max(abs(x2-x1-w), abs(y2-y1-h)) <= 2, (i,bottom,mask.getbbox())
-                continue
+            scale = 1
             if target == 232 and i > head_start:
                 # Fit-to-width scales the whole page for the wider bold NEXT.
                 # Measure it from the solid header and its one-pixel grid line,
@@ -707,8 +705,12 @@ def check_panels(stem, labels, head_start, word_pairs, scaled_pages, fallback_st
                 row_px = float(sheet.find(".//{*}row").get("ht"))*96/72
                 scale = (end-top+1)/row_px
                 assert 0.97 <= scale <= 1.01 and y1 > bottom and y2 < end, (i,scale,bottom,y1,y2)
-                assert max(abs(x2-x1-96*scale), abs(y2-y1-target*scale)) <= 1, (i,scale,mask.getbbox())
                 assert mask.histogram()[255] == (x2-x1)*(y2-y1), i
+            if i in scaled_pages:
+                assert y1 > bottom and max(abs(x2-x1-w*scale), abs(y2-y1-h*scale)) <= 2, (i,bottom,mask.getbbox())
+                continue
+            if target == 232 and i > head_start:
+                assert max(abs(x2-x1-96*scale), abs(y2-y1-target*scale)) <= 1, (i,scale,mask.getbbox())
                 continue
             assert y1>bottom and abs(x2-x1-96)<=1 and abs(y2-y1-target)<=2, (i,bottom,mask.getbbox())
             if label in square_controls:
@@ -764,6 +766,97 @@ for bold in (False, True):
 
 assert len(labels) == 52 and len(word_pairs) == 10
 check_panels("mixed-width", labels, head_start, word_pairs, scaled_pages, 0, 32)
+
+
+# The marker is inside the first run of the last pair. Before the fix
+# Calc kept it in the PDF text layer even when it was invisible on paper.
+labels, word_pairs, scaled_pages = [], [], {}
+for bold in (False, True):
+    if bold:
+        head_start = len(labels)
+        changes = [("W", 37, 17, "/", 17), ("M", 22, 33, "-", 17), ("t", 19, 89, "-", 18)]
+    else:
+        changes = [("B", 38, 23, "/", 17), ("W", 20, 30, "/", 17), ("i", 37, 75, "-", 18),
+                   ("I", 39, 56, " ", 18), ("M", 22, 33, "-", 17), ("r", 19, 89, "-", 18)]
+    for b, n, m, sep, lines in changes:
+        prefix = ("D"*n + sep + b*m + sep)*8 + "DD"
+        suffix = "D"*(n-3) + sep + b*(m-5) + "-END"
+        for h in (0, 96, 232):
+            word_pairs.append(len(labels)+1)
+            for marker in "NH":
+                if h == 232:
+                    scaled_pages[len(labels)+1] = 511-8-6-16*lines
+                labels.append((prefix+marker+suffix, h, 1))
+
+    # The 49 over-shrunk and 66 obscured pages use identical artwork.
+    # Group pairs by their measured line count to check both sides of the
+    # wrap threshold without requiring the archived workbooks at build time.
+    if bold:
+        runs = [
+            ("CM BM", 34, 23, " ", 12),
+            ("Ct Bt", 37, 51, " ", 13),
+            ("Cr Br", 13, 88, " ", 13),
+            ("CO BO", 13, 44, " ", 12),
+            ("WD WÅ WK", 13, 43, "-", 12),
+            ("WÉ WX", 14, 45, "-", 12),
+            ("DW ÅW", 37, 17, "/", 23),
+            ("DM ÅM", 22, 33, "-", 23),
+            ("DM ÅM", 27, 28, "/", 23),
+            ("Dt Åt", 19, 89, "-", 24),
+            ("DO ÅO", 15, 41, "/", 23),
+            ("ÉD ÉÅ ÉK", 23, 38, "/", 23),
+            ("ÉC ÉB", 36, 26, "/", 23),
+            ("ÉM", 23, 33, "/", 23),
+            ("CW BW", 41, 14, "/", 23),
+            ("Cr Br", 45, 28, "-", 24),
+            ("CO BO", 45, 14, "-", 23),
+            ("CO BO", 41, 17, "/", 23),
+            ("WC WB", 10, 47, "-", 23),
+            ("Wt", 11, 99, "-", 24),
+        ]
+    else:
+        runs = [
+            ("CÅ CÉ CB CK CX", 42, 20, " ", 12),
+            ("CÅ CÉ CB CK CX", 35, 27, "-", 12),
+            ("CW", 33, 21, " ", 12),
+            ("CW", 43, 13, "-", 12),
+            ("Ci", 43, 57, " ", 13),
+            ("BD BC", 20, 42, " ", 12),
+            ("BD BC", 27, 35, "-", 12),
+            ("BW", 45, 14, "-", 12),
+            ("BI Bt", 45, 49, " ", 13),
+            ("BI Bt", 46, 45, "-", 13),
+            ("BM", 33, 26, " ", 12),
+            ("WD WC", 21, 33, " ", 12),
+            ("WD WC", 13, 43, "-", 12),
+            ("WÅ WÉ WB WK WX", 14, 45, "-", 12),
+            ("WI Wt", 28, 62, " ", 13),
+            ("WM", 33, 15, " ", 12),
+            ("Wa", 22, 41, " ", 13),
+            ("DÅ DÉ DB DK DX CÅ CÉ CB CK CX", 38, 23, "/", 23),
+            ("DW", 20, 30, "/", 23),
+            ("Di Ci", 37, 75, "-", 24),
+            ("DI Dt", 39, 56, " ", 24),
+            ("DM CM", 22, 33, "-", 23),
+            ("DM CM", 19, 35, "/", 23),
+            ("Dr", 19, 89, "-", 24),
+            ("DO CO", 14, 42, "/", 23),
+            ("ÅD ÅC ÉD ÉC BD BC", 22, 39, "/", 23),
+            ("Åi Éi Bi", 29, 108, "-", 24),
+            ("ÅM ÉM BM", 33, 25, "/", 23),
+            ("ÅO ÉO BO", 28, 31, "/", 23),
+            ("Wi", 21, 106, "-", 24),
+            ("Wr", 11, 99, "-", 24),
+        ]
+
+    for pairs, n, m, sep, lines in runs:
+        for a, b in pairs.split():
+            label = (a*n+sep+b*m+sep)*11 + a*n+sep+"N"+b*(m-5)+"-END"
+            if lines >= 23:
+                scaled_pages[len(labels)+1] = 129 if lines == 23 else 126
+            labels.append((label, 232, 1))
+assert (len(labels), len(word_pairs), len(scaled_pages)) == (169, 27, 84)
+check_panels("mixed-latin", labels, head_start, word_pairs, scaled_pages, 0, 49)
 
 # Mixed progressive/sequential streams with several subsampling factors,
 # component modes and quantization tables. The original JPEG bytes must survive.

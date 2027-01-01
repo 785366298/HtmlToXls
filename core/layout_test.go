@@ -843,3 +843,50 @@ func TestMixedLatinWrap(t *testing.T) {
 		}
 	}
 }
+
+// Calc prints these mixtures in 12–14 or 23–24 lines. For a slash,
+// reversing the order can change which pair fits after the first break.
+func TestMixedLatinLineCounts(t *testing.T) {
+	for _, tc := range []struct {
+		a, sep, b   string
+		n, m, lines int
+		head        bool
+	}{
+		{"D", "/", "B", 38, 23, 23, false}, {"D", "/", "W", 20, 30, 23, false},
+		{"D", "-", "i", 37, 75, 24, false}, {"D", " ", "I", 39, 56, 24, false},
+		{"D", "-", "M", 22, 33, 23, false}, {"D", "-", "r", 19, 89, 24, false},
+		{"D", "/", "W", 37, 17, 23, true}, {"D", "-", "M", 22, 33, 23, true},
+		{"D", "-", "t", 19, 89, 24, true}, {"D", "/", "i", 32, 89, 14, false},
+		{"C", " ", "W", 33, 21, 12, false}, {"W", " ", "C", 21, 33, 12, false},
+		{"W", " ", "I", 28, 62, 13, false}, {"W", " ", "M", 33, 15, 12, false},
+		{"W", " ", "a", 22, 41, 13, false}, {"W", " ", "t", 28, 62, 13, false},
+		{"B", "/", "W", 33, 22, 12, false}, {"W", "/", "D", 13, 42, 13, false},
+		{"B", "-", "O", 45, 14, 23, true}, {"W", "-", "X", 14, 45, 12, true},
+	} {
+		a := strings.Repeat(tc.a, tc.n) + tc.sep
+		b := strings.Repeat(tc.b, tc.m) + tc.sep
+		c := Cell{Text: strings.Repeat(a+b, 11) + a + "N" + strings.Repeat(tc.b, tc.m-5) + "-END"}
+		if got := wrappedLines(&c, 582, tc.head); got != tc.lines {
+			t.Errorf("%+v: got %d lines", tc, got)
+		}
+	}
+}
+
+// For each separator, the first two runs plus their break allowance
+// use 90111, 90112 and 90113 font units respectively in Calc.
+func TestLatinBreakPrecision(t *testing.T) {
+	for _, tc := range []struct {
+		a, sep, b   string
+		n, m, lines int
+	}{
+		{"i", " ", "I", 93, 83, 4}, {"D", " ", "I", 44, 43, 6}, {"D", " ", "O", 25, 33, 6},
+		{"B", "-", "i", 22, 129, 4}, {"D", "-", "I", 40, 52, 6}, {"D", "-", "O", 18, 39, 6},
+		{"O", "/", "i", 40, 52, 3}, {"D", "/", "O", 29, 28, 5}, {"a", "/", "i", 14, 158, 4},
+	} {
+		pair := strings.Repeat(tc.a, tc.n) + tc.sep + strings.Repeat(tc.b, tc.m) + tc.sep
+		c := Cell{Text: strings.Repeat(pair, 3) + "Z"}
+		if got := wrappedLines(&c, 582, false); got != tc.lines {
+			t.Errorf("%+v: got %d lines", tc, got)
+		}
+	}
+}

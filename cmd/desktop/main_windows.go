@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	title   = "HtmlToXls v2.0.18"
+	title   = "HtmlToXls v2.0.19"
 	inputID = 101 + iota
 	outputID
 	openID

@@ -217,6 +217,13 @@ func TestExifThumbnailRange(t *testing.T) {
 			checkPNGChunks(t, fmt.Sprintf("%v thumbnail %s", order, name), p, chunk("eXIf", data), good)
 		}
 		check("exact fit", d, true)
+		// A complete JPEG reference remains sufficient with dimensions
+		// even if the optional Compression tag was omitted.
+		sized := completeStripExif(order, 4, 3, 2, []uint32{8, 4})
+		sized = append(sized[:28+2*12], d[28:]...)
+		order.PutUint16(sized[26:], 4)
+		order.PutUint32(sized[36+2*12:], 56+2*12)
+		check("JPEG dimensions without compression", sized, true)
 		check("truncated", d[:len(d)-1], false)
 		// Keep the reference in bounds even when the stream itself is bad.
 		jpg := thumb.Bytes()
@@ -377,5 +384,33 @@ func TestExifThumbnailStrips(t *testing.T) {
 			}
 			check(fmt.Sprintf("missing field or wrong type at %d", pos), d, false)
 		}
+	}
+}
+
+func TestMissingThumbnailData(t *testing.T) {
+	p := singlePixelPNG(t, 2)
+	for _, order := range []binary.ByteOrder{le, be} {
+		check := func(name string, d []byte, good bool) {
+			t.Helper()
+			checkPNGChunks(t, fmt.Sprintf("%v %s", order, name), p, chunk("eXIf", d), good)
+		}
+		// Remove both strip fields and their storage. End the TIFF at
+		// the next-directory pointer so neither reference can be inferred.
+		d := completeStripExif(order, 4, 3, 2, []uint32{8, 4})
+		copy(d[28+5*12:], d[28+6*12:28+8*12])
+		d = d[:28+7*12+4]
+		order.PutUint16(d[26:], 7)
+		order.PutUint32(d[len(d)-4:], 0)
+		check("uncompressed without strips", d, false)
+		order.PutUint16(d[28+3*12+8:], 6)
+		check("JPEG without offset and length", d, false)
+		// Remove Compression as well, retaining dimensions and RowsPerStrip.
+		copy(d[28+3*12:], d[28+4*12:])
+		d = d[:len(d)-12]
+		order.PutUint16(d[26:], 6)
+		check("default compression without strips", d, false)
+		// The same fields in the main directory describe the PNG itself.
+		order.PutUint32(d[4:], 26)
+		check("main image metadata", d, true)
 	}
 }
