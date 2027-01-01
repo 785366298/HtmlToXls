@@ -143,14 +143,10 @@ func (b *Book) image(s *Sheet, c *Cell, src, alt string) string {
 			return skip(&r.Broken)
 		}
 		for _, thumb := range info.thumbnails {
-			cfg := jpegConfig(thumb)
-			if cfg.Width == 0 {
-				return skip(&r.Broken)
-			}
-			if !budget.reservePixels(cfg.Width * cfg.Height) {
+			if !budget.reservePixels(thumb.width * thumb.height) {
 				return skip(&r.Limit)
 			}
-			if !validJPEG(thumb) {
+			if !validJPEG(thumb.data) {
 				return skip(&r.Broken)
 			}
 		}

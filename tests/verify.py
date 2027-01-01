@@ -365,8 +365,9 @@ with ZipFile(READ / "multi.xlsx") as z:
         assert img.size == expected.size and img.convert("RGB").tobytes() == expected.convert("RGB").tobytes()
         assert max(abs(w-img.width), abs(h-img.height)) <= 1, (w,h,img.size)
     print("Calc multi: 2 sheets, 5 pictures / 4 BLIPs, pixels, merge, 32767 UTF-16 units OK")
-# Keep a separate, bounded allowance for each large Calc export.
-large_timeout = 240
+# A single 568-sheet export can exceed four minutes on a busy host.
+# Keep a separate bound per export, doubled for the larger image panels.
+large_timeout = 480
 calc([sample, cross], "pdf")
 for path in display:
     calc([path], "pdf", timeout=large_timeout)
@@ -857,6 +858,83 @@ for bold in (False, True):
             labels.append((label, 232, 1))
 assert (len(labels), len(word_pairs), len(scaled_pages)) == (169, 27, 84)
 check_panels("mixed-latin", labels, head_start, word_pairs, scaled_pages, 0, 49)
+
+
+# A small error in a mixed pair can double or halve the line count.
+# Vary only the N/H in the penultimate printed line of each pair.
+labels, word_pairs, scaled_pages = [], [], {}
+for a, n, sep, b, m in [("D", 35, " ", "∝", 26), ("i", 96, "/", "μ", 38), ("A", 23, " ", "∝", 40)]:
+    prefix = (a*n+sep+b*m+sep)*8+a*2
+    suffix = a*(n-3)+sep+b*(m-5)+"-END"
+    for h in (0, 96, 232):
+        word_pairs.append(len(labels)+1)
+        for marker in "NH":
+            if h == 232:
+                scaled_pages[len(labels)+1] = 511-8-6-16*17
+            labels.append((prefix+marker+suffix, h, 1))
+
+
+# Fixed synthetic inputs from the boundary sweep. Each group lists the
+# first run, separator, and alternative glyphs for the second run.
+def symbol_panels(runs, lines=None):
+    for a, n, sep, glyphs, m in runs:
+        for b in glyphs:
+            label = (a*n+sep+b*m+sep)*11+a*n+sep+"N"+b*(m-5)+"-END"
+            if lines:
+                scaled_pages[len(labels)+1] = max(126, 511-8-6-16*lines)
+            labels.append((label, 232, 1))
+
+
+symbol_panels([
+    ("D", 33, "-", "§", 35), ("D", 22, " ", "€", 51), ("D", 31, "-", "ø", 34),
+    ("D", 37, " ", "Æ", 17), ("D", 24, "-", "æǽ", 29), ("D", 29, "-", "æǽ", 25),
+    ("D", 34, " ", "∅", 22), ("D", 17, "/", "%", 34), ("D", 37, "-", "&", 20),
+    ("W", 28, " ", "§", 31), ("W", 15, " ", "ø", 48), ("W", 15, " ", "æǽ", 33),
+    ("W", 27, "-", "ß", 29), ("W", 26, "-", "%", 21), ("W", 12, " ", "&", 39),
+    ("i", 105, "/", "∴", 31), ("i", 117, "-", "!", 62), ("i", 123, "-", "Æ", 16),
+    ("i", 126, "/", "æǽ", 17), ("i", 72, " ", "ß", 45), ("i", 85, "-", "∅", 28),
+    ("i", 89, "-", "∅", 27), ("i", 86, "/", "&", 29), ("i", 101, "/", "&", 25),
+    ("A", 29, "-", "§", 43), ("A", 41, " ", "€", 30), ("A", 41, "-", "ø", 26),
+    ("A", 39, "-", "∴", 27), ("A", 38, " ", "$", 33), ("A", 26, "-", "æǽ", 29),
+    ("A", 25, " ", "∅", 31), ("A", 40, "/", "%", 18), ("A", 14, "-", "&", 41),
+    ("0", 44, " ", "∴", 30), ("0", 48, " ", "æǽ", 19), ("0", 17, "-", "ß", 55),
+    ("0", 27, "/", "∅", 32), ("0", 36, "-", "%", 26), ("0", 28, "-", "%", 31),
+    ("0", 19, " ", "&", 40), ("r", 82, "-", "Æ", 16), ("r", 81, "/", "æǽ", 18),
+    ("r", 38, "/", "æǽ", 34), ("r", 61, " ", "ß", 38), ("r", 41, "-", "∅", 34),
+    ("r", 30, "/", "&", 40),
+])
+symbol_panels([
+    ("D", 35, " ", "∝", 26), ("i", 96, "/", "μ", 38), ("A", 23, " ", "∝", 40),
+    ("0", 21, "/", "∝", 44), ("r", 79, "-", "∝", 24),
+], lines=23)
+symbol_panels([("0", 32, " ", "μ", 45)], lines=24)
+head_start = len(labels)
+symbol_panels([
+    ("D", 14, " ", "§", 60), ("D", 21, "/", "Æ", 25), ("D", 18, "/", "Æ", 27),
+    ("D", 32, " ", "æǽ", 23), ("D", 31, "-", "ß", 34), ("D", 24, "-", "%", 29),
+    ("D", 29, "-", "%", 25), ("D", 15, " ", "&", 36), ("W", 18, "-", "€$", 47),
+    ("W", 11, "-", "!", 98), ("W", 25, "-", "Æ", 18), ("W", 15, " ", "ß", 48),
+    ("i", 53, "-", "§", 51), ("i", 99, " ", "€$", 29), ("i", 82, " ", "Æ", 19),
+    ("i", 86, " ", "Æ", 18), ("i", 85, "-", "æǽ", 22), ("i", 36, "/", "%", 37),
+    ("i", 100, "-", "&", 17), ("i", 77, "-", "&", 24), ("A", 14, " ", "§", 60),
+    ("A", 21, "/", "Æ", 25), ("A", 18, "/", "Æ", 27), ("A", 32, " ", "æǽ", 23),
+    ("A", 31, "-", "ß", 34), ("A", 24, "-", "%", 29), ("A", 29, "-", "%", 25),
+    ("A", 15, " ", "&", 36), ("0", 49, "/", "§", 28), ("0", 49, "-", "€$", 29),
+    ("0", 45, "/", "ø", 29), ("0", 38, "-", "!", 66), ("0", 17, "-", "Æ", 31),
+    ("0", 32, "/", "æǽ", 28), ("0", 36, "/", "&", 25), ("0", 41, "/", "&", 22),
+    ("r", 71, "-", "§", 28), ("r", 36, " ", "€$", 53), ("r", 56, "-", "ø", 35),
+    ("r", 36, " ", "Æ", 27), ("r", 63, "-", "æǽ", 21), ("r", 60, "/", "ß", 32),
+    ("r", 30, "/", "%", 35), ("r", 60, "/", "%", 22), ("r", 62, "-", "&", 21),
+    ("r", 55, "-", "&", 24),
+])
+symbol_panels([
+    ("D", 13, "/", "∝", 47), ("D", 14, "/", "∝", 46), ("D", 14, "/", "∅", 38),
+    ("W", 25, "-", "∅", 23), ("i", 91, " ", "∝", 26), ("i", 40, " ", "∅", 38),
+    ("A", 13, "/", "∝", 47), ("A", 14, "/", "∝", 46), ("A", 14, "/", "∅", 38),
+    ("0", 27, "-", "∅", 33),
+], lines=23)
+assert (len(labels), len(word_pairs), len(scaled_pages)) == (143, 9, 22)
+check_panels("mixed-symbols", labels, head_start, word_pairs, scaled_pages, 0, 109)
 
 # Mixed progressive/sequential streams with several subsampling factors,
 # component modes and quantization tables. The original JPEG bytes must survive.

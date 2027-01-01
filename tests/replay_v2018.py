@@ -32,7 +32,7 @@ def media():
     print("100 PNGs: 62 broken, 38 originals intact. Checked placeholders, counts, media, OBJ and anchors.")
 
 
-def illustrated(stem):
+def illustrated(stem, archive=archive):
     src = archive / "layout" / (stem+".html")
     path, report = convert(stem, src.read_bytes())
     book, old = Book(path), Book(src.with_suffix(".xls"))
@@ -93,16 +93,16 @@ def boundaries():
           f"85 scaled long. Max short XLS/Calc error {max(errors):.5f} px, min gap {min(gaps):.5f} px.")
 
 
-def occlusion():
-    book = illustrated("long18")
+def occlusion(stem="long18", count=66, *, archive=archive, out=out):
+    book = illustrated(stem, archive)
     moved = edit(book, "right", move_x)
-    assert moved.sheets == book.sheets and len(book.sheets) == 66
+    assert moved.sheets == book.sheets and len(book.sheets) == count
     for a, b in zip(book.anchors, moved.anchors, strict=True):
         assert [y-x for x, y in zip(a, b)] == [0, 600, 0, 0, 0, 600, 0, 0]
     pdf, control = export([book.f, moved.f], "pdf", out / "calc", timeout=480)
     printed = list(words(pdf))
     assert printed == list(words(control))
-    for i, (sh, row, obs) in enumerate(zip(book.sheets, rows("long18", archive), printed, strict=True), 1):
+    for i, (sh, row, obs) in enumerate(zip(book.sheets, rows(stem, archive), printed, strict=True), 1):
         assert obs[0] == sh["cell"][0, 0].replace(" ", "") and obs[1] == int(row["lines"]) and obs[2] < 0
         normal, shifted = (rasterpage(p, i, 144) for p in (pdf, control))
         x, y, end, bottom = box(normal)
@@ -115,7 +115,7 @@ def occlusion():
         else:
             ink = sum(ImageChops.darker(r, ImageChops.darker(g, b)).histogram()[216:])
         assert ink == 0, (row["case"], ink)
-    print("66 long pages: moving the image horizontally exposed no text at 144 dpi.")
+    print(f"{count} long pages: moving the image horizontally exposed no text at 144 dpi.")
 
 
 if __name__ == "__main__":

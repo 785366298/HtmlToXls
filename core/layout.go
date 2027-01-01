@@ -117,17 +117,22 @@ func glyphPixels(r rune) int {
 	}
 }
 
-// The fallback tables use hundredths of a pixel. For Latin runs, keep
-// Arial-compatible advances in 1/2048 em through the entire line. Even
-// rounding each letter to 0.01 px can move a whole word across a break.
-const lineScale = 100
+// The fallback tables use hundredths of a pixel. Keep Arial-compatible
+// advances in 1/2048 em through the entire line, including mixed runs.
+// Rounding each glyph to 0.01 px can move a whole word across a break.
+const (
+	lineScale  = 100
+	unitsPerEm = 2048
+	// One tick is 1/100 of a font unit. Keep fractional units across
+	// segments and slash lookahead until the whole line has been fitted.
+	ticksPerUnit = 100
+)
 
 // A nominal 582 px text area (column width 80) prints just under 44 em
 // in Calc at 10 pt. A line of 90111 units fits, 90112 wraps.
 func wrapUnits(hundredths int) int {
-	const em = 2048
 	const reference = 582 * lineScale
-	return (hundredths*44*em + reference/2) / reference
+	return (hundredths*44*unitsPerEm + reference/2) / reference
 }
 
 // Return zero for glyphs covered by the measured fallback estimates.
@@ -155,13 +160,13 @@ func fontAdvance(r rune, head bool) int {
 		return weight(1024, 1139)
 	case 'z':
 		return 1024
-	case 'a', 'e', 'à', 'á', 'â', 'ã', 'ä', 'å', 'ą', 'è', 'é', 'ê', 'ë':
+	case 'a', 'e', 'à', 'á', 'â', 'ã', 'ä', 'å', 'ą', 'è', 'é', 'ê', 'ë', '§', '$', '€', '£', '¥':
 		return 1139
 	case 'L', 'Ł', 'b', 'd', 'g', 'h', 'n', 'o', 'p', 'q', 'u', 'ñ', 'ò', 'ó', 'ô', 'õ', 'ö', 'ù', 'ú', 'û', 'ü':
 		return weight(1139, 1251)
 	case 'F', 'T', 'Z', 'Ż':
 		return 1251
-	case 'A', 'B', 'K', 'Á', 'Å', 'À', 'Â', 'Ã', 'Ä':
+	case 'A', 'B', 'K', 'Á', 'Å', 'À', 'Â', 'Ã', 'Ä', '&':
 		return weight(1366, 1479)
 	case 'E', 'P', 'S', 'V', 'X', 'Y', 'É', 'È', 'Ê', 'Ë':
 		return 1366
@@ -177,7 +182,16 @@ func fontAdvance(r rune, head bool) int {
 		return weight(1706, 1821)
 	case 'W':
 		return 1933
-	// These signs share the same break rules in mixed runs.
+	case 'Æ':
+		return unitsPerEm
+	case 'æ', 'ǽ', '%':
+		return 1821
+	case 'ø', 'ß':
+		return 1251
+	case '!':
+		return weight(569, 682)
+	case 'μ':
+		return weight(1180, 1253)
 	case 'α':
 		return weight(1184, 1259)
 	case 'θ':
@@ -209,16 +223,13 @@ func estimatedAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		return weight(regular, bold), 0
 	}
 	switch r {
-	case '«', '»', '‒', 'ё', '_', '#', '$', 'а', 'е', '–', '§':
+	case '«', '»', '‒', 'ё', '_', '#', 'а', 'е', '–':
 		return weight(738, 742), 0
-	case '£', '¥', '€':
-		// Repeated currency symbols fit slightly more tightly in Calc.
-		return weight(722, 742), 0
 	case 'η', 'р', '?', 'о':
 		return weight(738, 815), 0
 	case 'у', 'λ', 'γ', 'κ', 'ν', 'с':
 		return weight(665, 742), 0
-	case 'ŧ', '[', ']', '!', ':', ';':
+	case 'ŧ', '[', ']', ':', ';':
 		return weight(370, 445), 0
 	case '.', ',':
 		return 370, 0
@@ -248,10 +259,6 @@ func estimatedAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		return 1332, 0
 	case '≔':
 		return weight(1332, 1404), 0
-	case '∝':
-		return 938, 0
-	case '∴', '∵':
-		return weight(849, 926), 0
 	case '∊':
 		return weight(950, 993), 0
 	case '∋':
@@ -264,8 +271,6 @@ func estimatedAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		return 1109, 0
 	case '≪', '≫':
 		return 1386, 0
-	case '∅':
-		return weight(1155, 1135), 0
 	case '№':
 		return weight(1430, 1486), 0
 	case 'Δ', 'В':
@@ -276,14 +281,12 @@ func estimatedAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		return 960, 0
 	case 'Ο', 'О':
 		return 1030, 0
-	case 'ß', 'ø', 'Т', '¿', '∆':
+	case 'Т', '¿', '∆':
 		return 815, 0
 	case 'М', '¼':
 		return 1100, 0
 	case 'ḿ', 'ṁ', 'ṃ', 'ᵯ':
 		return weight(1100, 1190), 0
-	case 'æ', 'ǽ', '%':
-		return 1186, 0
 	case 'ȸ', 'ȹ':
 		// At 582 px a 24+25 pair fits in regular with a space,
 		// but not with the two retained hyphens or slashes.
@@ -332,8 +335,6 @@ func estimatedAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		return weight(760, 815), 0
 	case 'µ': // Micro sign (U+00B5) has its own bold face.
 		return 762, 0
-	case 'μ':
-		return weight(762, 809), 0
 	case 'ω':
 		return weight(1041, 1123), 0
 	case 'π':
@@ -404,7 +405,7 @@ func estimatedAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		advance = 1250
 	case strings.ContainsRune("ɯɰɱ", r):
 		advance = 1100
-	case r == 'Æ' || r == 'Œ' || r == '…' || r == '—':
+	case r == 'Œ' || r == '…' || r == '—':
 		advance = 1325
 	case r == 'Ψ':
 		advance = 1110
@@ -445,11 +446,35 @@ func estimatedAdvance(r rune, head bool) (advance, flowAdjustment int) {
 	return advance, flowAdjustment
 }
 
-func segmentWidth(s string, width int, head bool) int {
+// Measured break positions for these fallback signs use hundredths
+// of an em, including in runs next to Arial-compatible glyphs.
+func symbolHundredthsEm(r rune, head bool) int {
+	switch r {
+	case '∝':
+		return 71
+	case '∴', '∵':
+		if head {
+			return 70
+		}
+		return 64
+	case '∅':
+		if head {
+			return 86
+		}
+		return 87
+	}
+	return 0
+}
+
+func segmentTicks(s string, width int, head bool) int {
 	exact, other, flowAdjustment := 0, 0, 0
 	for _, r := range s {
 		if units := fontAdvance(r, head); units != 0 {
-			exact += units
+			exact += units * ticksPerUnit
+			continue
+		}
+		if n := symbolHundredthsEm(r, head); n != 0 {
+			exact += n * unitsPerEm // 1/100 em = 2048 ticks
 			continue
 		}
 		a, adjustment := estimatedAdvance(r, head)
@@ -458,9 +483,9 @@ func segmentWidth(s string, width int, head bool) int {
 	}
 	// Long unbroken symbol runs use separate estimates for fallback
 	// fonts and the space lost at a character break on each line.
-	advance := exact + wrapUnits(other)
+	advance := exact + wrapUnits(other)*ticksPerUnit
 	if advance > width {
-		advance = exact + wrapUnits(other+flowAdjustment)
+		advance = exact + wrapUnits(other+flowAdjustment)*ticksPerUnit
 	}
 	return advance
 }
@@ -471,11 +496,11 @@ func wrappedLines(c *Cell, width int, head bool) int {
 	if len(c.images) == 0 && !strings.ContainsAny(c.Text, " -/‐–—") {
 		return (c.pixels + width - 1) / width
 	}
-	width = wrapUnits(width*lineScale) - 1
+	width = wrapUnits(width*lineScale)*ticksPerUnit - 1
 	lines, used := 1, 0
-	space := fontAdvance(' ', head)
+	space := fontAdvance(' ', head) * ticksPerUnit
 	place := func(segment string, gap, reserve int) {
-		w := segmentWidth(segment, width, head)
+		w := segmentTicks(segment, width, head)
 		// A long continuous run may share its first line with a prefix
 		// ending in punctuation. Once a line has wrapped, keep the last
 		// fragment of each run instead of streaming the next one into it.
@@ -513,9 +538,9 @@ func wrappedLines(c *Cell, width int, head bool) int {
 				place(word[start:i], gap, 0)
 				start, gap = i, 0
 			}
-			// Calc can wrap within runs of № and ∓, even when
+			// Calc can wrap within runs of №, ∓ and currency signs, even when
 			// the next whole run would not fit in the remaining space.
-			repeatBreak := (r == '№' || r == '∓') && strings.HasPrefix(word[i+utf8.RuneLen(r):], string(r))
+			repeatBreak := strings.ContainsRune("№∓$€£¥", r) && strings.HasPrefix(word[i+utf8.RuneLen(r):], string(r))
 			if han || repeatBreak || r == '-' || r == '/' || r == '‐' || r == '–' || r == '—' {
 				end := i + utf8.RuneLen(r)
 				// A run of en dashes stays together at a space boundary.
@@ -527,7 +552,7 @@ func wrappedLines(c *Cell, width int, head bool) int {
 				reserve := 0
 				if r == '/' && end < len(word) {
 					_, size := utf8.DecodeRuneInString(word[end:])
-					reserve = segmentWidth(word[end:end+size], width, head)
+					reserve = segmentTicks(word[end:end+size], width, head)
 				}
 				place(word[start:end], gap, reserve)
 				start, gap = end, 0

@@ -414,3 +414,116 @@ func TestMissingThumbnailData(t *testing.T) {
 		check("main image metadata", d, true)
 	}
 }
+
+// Single-value TIFF entries for thumbnail directories sharing one payload.
+type thumbnailField struct {
+	tag, typ uint16
+	value    uint32
+}
+
+func thumbnailExif(order binary.ByteOrder, dirs [][]thumbnailField, payload []byte) []byte {
+	// Reuse the orientation-only IFD0. The referenced data follows the
+	// last directory, and the next-directory pointers form a chain.
+	d := completeStripExif(order, 1, 1, 1, []uint32{1})[:26]
+	dataPos := len(d)
+	for _, fields := range dirs {
+		dataPos += 6 + len(fields)*12
+	}
+	for i, fields := range dirs {
+		start := len(d)
+		d = append(d, make([]byte, 6+12*len(fields))...)
+		order.PutUint16(d[start:], uint16(len(fields)))
+		for j, field := range fields {
+			entry := d[start+2+j*12:]
+			order.PutUint16(entry, field.tag)
+			order.PutUint16(entry[2:], field.typ)
+			order.PutUint32(entry[4:], 1)
+			switch field.tag {
+			case 0x111, 0x201:
+				field.value = uint32(dataPos)
+			case 0x117, 0x202:
+				field.value = uint32(len(payload))
+			}
+			if field.typ == 3 {
+				order.PutUint16(entry[8:], uint16(field.value))
+			} else {
+				order.PutUint32(entry[8:], field.value)
+			}
+		}
+		if i+1 < len(dirs) {
+			order.PutUint32(d[len(d)-4:], uint32(len(d)))
+		}
+	}
+	return append(d, payload...)
+}
+
+// Only one JPEG range is stored. Each referring directory can independently
+// omit a dimension, or give it as a SHORT (width) or LONG (height).
+func TestJPEGThumbnailDimensions(t *testing.T) {
+	p := singlePixelPNG(t, 2)
+	var jpg bytes.Buffer
+	requireOK(t, jpeg.Encode(&jpg, image.NewGray(image.Rect(0, 0, 15, 10)), nil))
+	for _, order := range []binary.ByteOrder{le, be} {
+		for _, compression := range []bool{false, true} {
+			for _, tc := range []struct {
+				dirs [][2]uint32
+				good bool
+			}{
+				{[][2]uint32{{15, 10}}, true}, {[][2]uint32{{16, 10}}, false}, {[][2]uint32{{15, 9}}, false},
+				{[][2]uint32{{15, 0}, {0, 10}, {0, 0}}, true}, {[][2]uint32{{0, 10}, {16, 0}}, false},
+				{[][2]uint32{{15, 10}, {0, 9}}, false}, {[][2]uint32{{15, 0}, {0, 65546}}, false},
+			} {
+				var dirs [][]thumbnailField
+				for _, dims := range tc.dirs {
+					var fields []thumbnailField
+					if dims[0] != 0 {
+						fields = append(fields, thumbnailField{0x100, 3, dims[0]})
+					}
+					if dims[1] != 0 {
+						fields = append(fields, thumbnailField{0x101, 4, dims[1]})
+					}
+					if compression {
+						fields = append(fields, thumbnailField{0x103, 3, 6})
+					}
+					dirs = append(dirs, append(fields, thumbnailField{0x201, 4, 0}, thumbnailField{0x202, 4, 0}))
+				}
+				exif := thumbnailExif(order, dirs, jpg.Bytes())
+				raw := bytes.Join([][]byte{p[:33], chunk("eXIf", exif), p[33:]}, nil)
+				b := parsed(t, tableOf("A"+tagged("png", raw)+"B<td>NEXT"))
+				want, pixels, text := Report{Sheets: 1, Rows: 1, Broken: 1}, 0, "A[图片: FAKE…]B"
+				if tc.good {
+					want, pixels, text = Report{Sheets: 1, Rows: 1, Embedded: 1, Media: 1}, 151, "AB"
+				}
+				if b.Report != want || b.images.pixels != pixels || b.Sheets[0].Rows[0][0].Text != text || b.Sheets[0].Rows[0][1].Text != "NEXT" {
+					t.Errorf("%v compression=%t %v: %+v, pixels=%d", order, compression, tc.dirs, b.Report, b.images.pixels)
+				}
+			}
+		}
+	}
+}
+
+func TestRGBThumbnailDefaultSamples(t *testing.T) {
+	p := singlePixelPNG(t, 2)
+	for _, order := range []binary.ByteOrder{le, be} {
+		for _, explicit := range []bool{false, true} {
+			for _, tc := range []struct {
+				width, length uint32
+				good          bool
+			}{
+				{8, 4, false}, {8, 11, false}, {8, 12, true},
+				// Nine bits per row occupy two bytes even in the final row.
+				{3, 7, false}, {3, 8, true},
+			} {
+				fields := []thumbnailField{{0x100, 4, tc.width}, {0x101, 4, 4}}
+				if explicit {
+					fields = append(fields, thumbnailField{0x103, 3, 1})
+				}
+				fields = append(fields, thumbnailField{0x106, 3, 2}, thumbnailField{0x111, 4, 0},
+					thumbnailField{0x116, 4, 4}, thumbnailField{0x117, 4, 0})
+				d := thumbnailExif(order, [][]thumbnailField{fields}, make([]byte, tc.length))
+				name := fmt.Sprintf("%v compression=%t width=%d length=%d", order, explicit, tc.width, tc.length)
+				checkPNGChunks(t, name, p, chunk("eXIf", d), tc.good)
+			}
+		}
+	}
+}

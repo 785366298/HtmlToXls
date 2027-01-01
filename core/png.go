@@ -368,7 +368,12 @@ func exifFieldOK(parent, tag uint16, typ, count int, value []byte, order binary.
 // Defer JPEG decoding until the PNG structure and all TIFF directories
 // have been checked. The caller charges pixels to the same book as the PNG.
 type pngInfo struct {
-	thumbnails [][]byte
+	thumbnails []jpegThumbnail
+}
+
+type jpegThumbnail struct {
+	data          []byte
+	width, height int // From the JPEG frame, independent of TIFF defaults.
 }
 
 func (p *pngInfo) exifOK(d []byte) bool {
@@ -397,6 +402,7 @@ func (p *pngInfo) exifOK(d []byte) bool {
 	seen := map[int]bool{}
 	type region struct {
 		start, end                        int
+		width, height                     uint32 // Optional dimensions of this JPEG reference.
 		directory, ascii, subsecond, jpeg bool
 	}
 	var regions []region
@@ -549,7 +555,10 @@ func (p *pngInfo) exifOK(d []byte) bool {
 			if !exifThumbnailOK(thumbnailOffset, thumbnailLength, len(d)) {
 				return false
 			}
-			regions = append(regions, region{start: int(thumbnailOffset), end: int(thumbnailOffset) + int(thumbnailLength), jpeg: true})
+			regions = append(regions, region{
+				start: int(thumbnailOffset), end: int(thumbnailOffset) + int(thumbnailLength),
+				jpeg: true, width: layout.width, height: layout.height,
+			})
 		}
 		if stripOffsets.count != stripLengths.count || stripOffsets.count > remainingStrips {
 			return false
@@ -559,8 +568,14 @@ func (p *pngInfo) exifOK(d []byte) bool {
 		if bitDepths != 0 && samples != 0 && bitDepths != samples {
 			return false
 		}
-		if channels := max(bitDepths, samples); rgb && channels != 0 && channels < 3 {
-			return false
+		channels := max(bitDepths, samples)
+		if rgb {
+			if channels != 0 && channels < 3 {
+				return false
+			}
+			// Without either field RGB still requires three samples,
+			// each at the TIFF default depth of one bit.
+			channels = max(3, channels)
 		}
 		// Equal counts alone also accept two missing arrays. In a thumbnail
 		// IFD, dimensions without a JPEG source imply uncompressed strips
@@ -569,7 +584,7 @@ func (p *pngInfo) exifOK(d []byte) bool {
 			if layout.compression == 1 || !hasJPEGField && (layout.width != 0 || layout.height != 0) {
 				return false
 			}
-		} else if !layout.complete(stripLengths, max(1, bitDepths, samples), order) {
+		} else if !layout.complete(stripLengths, max(1, channels), order) {
 			return false
 		}
 		remainingStrips -= stripOffsets.count
@@ -586,9 +601,15 @@ func (p *pngInfo) exifOK(d []byte) bool {
 	}
 	// Out-of-line values may share storage, but cannot cover any part of
 	// an IFD, including one discovered later through a subdirectory pointer.
-	sort.Slice(regions, func(i, j int) bool { return regions[i].start < regions[j].start })
+	sort.Slice(regions, func(i, j int) bool {
+		if regions[i].start == regions[j].start {
+			return regions[i].end < regions[j].end
+		}
+		return regions[i].start < regions[j].start
+	})
 	dirEnd, valueEnd, asciiEnd, subsecondEnd := 0, 0, 0, 0
 	jpegBudget, lastJPEG := len(d), region{}
+	var thumb jpegThumbnail
 	for _, r := range regions {
 		if r.start < dirEnd || r.directory && r.start < valueEnd {
 			return false
@@ -597,15 +618,26 @@ func (p *pngInfo) exifOK(d []byte) bool {
 			dirEnd = r.end
 		} else {
 			valueEnd = max(valueEnd, r.end)
-			// Decode a shared thumbnail once and bound the bytes scanned
-			// if directories give overlapping but distinct JPEG ranges.
-			if r.jpeg && r != lastJPEG {
-				jpegBudget -= r.end - r.start
-				if jpegBudget < 0 {
+			// Inspect a shared frame once, but check the dimensions in
+			// every referring IFD. Bound work on overlapping JPEG ranges.
+			if r.jpeg {
+				if r.start != lastJPEG.start || r.end != lastJPEG.end {
+					jpegBudget -= r.end - r.start
+					if jpegBudget < 0 {
+						return false
+					}
+					data := d[r.start:r.end]
+					cfg := jpegConfig(data)
+					if cfg.Width == 0 {
+						return false
+					}
+					thumb = jpegThumbnail{data, cfg.Width, cfg.Height}
+					p.thumbnails = append(p.thumbnails, thumb)
+					lastJPEG = r
+				}
+				if r.width != 0 && int(r.width) != thumb.width || r.height != 0 && int(r.height) != thumb.height {
 					return false
 				}
-				p.thumbnails = append(p.thumbnails, d[r.start:r.end])
-				lastJPEG = r
 			}
 			// Scan shared ASCII storage only once, even if many fields
 			// reference overlapping substrings of the same large value.
@@ -862,7 +894,7 @@ func iccDirectoryOK(d []byte, color int) bool {
 		}
 		tag := string(d[pos : pos+4])
 		switch tag {
-		case "desc", "cprt":
+		case "desc", "dmnd", "dmdd", "vued", "cprt":
 			// Validate the signature even when another tag already checked
 			// the contents of this exact payload.
 			legacy := "desc"

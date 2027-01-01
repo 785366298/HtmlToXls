@@ -890,3 +890,76 @@ func TestLatinBreakPrecision(t *testing.T) {
 		}
 	}
 }
+
+// The same glyph counts straddle Calc's line limit when the letter,
+// separator, or weight changes. A lost break repeats on every line.
+func TestMixedSymbolBreaks(t *testing.T) {
+	for _, tc := range []struct {
+		a, sep, b   string
+		n, m, lines int
+		bold        bool
+	}{
+		{"D", " ", "∝", 35, 26, 23, false},
+		{"i", "/", "μ", 96, 38, 23, false},
+		{"A", " ", "∝", 23, 40, 23, false},
+		{"0", " ", "μ", 32, 45, 24, false},
+		{"D", "/", "%", 17, 34, 12, false},
+		{"i", "-", "!", 117, 62, 13, false},
+		{"i", "-", "Æ", 123, 16, 12, false},
+		{"i", "-", "∅", 85, 28, 12, false},
+		{"D", "-", "ø", 31, 34, 12, false},
+		{"D", "-", "&", 37, 20, 12, false},
+		{"D", " ", "∴", 14, 48, 12, true},
+		{"D", " ", "∴", 15, 47, 23, true},
+		{"W", "-", "∝", 12, 45, 12, true},
+		{"W", "-", "∅", 25, 23, 23, true},
+		{"D", "/", "∅", 14, 38, 23, true},
+		{"i", " ", "∝", 91, 26, 23, true},
+		{"0", "-", "$", 49, 29, 13, true},
+		{"D", " ", "€", 22, 51, 13, false},
+	} {
+		a, b := strings.Repeat(tc.a, tc.n), strings.Repeat(tc.b, tc.m)
+		text := strings.Repeat(a+tc.sep+b+tc.sep, 11) + a + tc.sep + "N" + strings.Repeat(tc.b, tc.m-5) + "-END"
+		if got := wrappedLines(&Cell{Text: text}, 582, tc.bold); got != tc.lines {
+			t.Errorf("%+v: got %d lines", tc, got)
+		}
+	}
+}
+
+// Report whole font units for the character metrics probes. Production
+// line fitting keeps the fractional part for symbols in mixed runs.
+func segmentWidth(s string, width int, head bool) int {
+	return segmentTicks(s, width*ticksPerUnit, head) / ticksPerUnit
+}
+
+func TestNarrowLetterAdvances(t *testing.T) {
+	for bold, width := range []int{455, 569} {
+		for _, g := range []string{"i", "j", "l"} {
+			for _, sep := range []string{" ", "-", "/"} {
+				s := strings.Repeat(g, 100) + sep
+				got := segmentWidth(s, 90111, bold == 1) - segmentWidth(sep, 90111, bold == 1)
+				if got != 100*width {
+					t.Errorf("%s before %q bold=%d: net advance %d", g, sep, bold, got)
+				}
+			}
+		}
+	}
+}
+
+// At 582 px the pairs use 90111.96 and 90112.04 units. Converting
+// either symbol run to whole units would make both pairs wrap.
+func TestFractionalSymbolBreaks(t *testing.T) {
+	for _, tc := range []struct {
+		prefix         string
+		symbols, lines int
+	}{
+		{strings.Repeat("W", 20) + strings.Repeat("r", 33) + strings.Repeat("E", 8), 12, 4},
+		{strings.Repeat("W", 21) + strings.Repeat("i", 15) + strings.Repeat("E", 17), 13, 6},
+	} {
+		pair := tc.prefix + " " + strings.Repeat("∝", tc.symbols) + " "
+		c := &Cell{Text: strings.Repeat(pair, 3) + "END"}
+		if got := wrappedLines(c, 582, false); got != tc.lines {
+			t.Errorf("%d symbols: got %d lines, want %d", tc.symbols, got, tc.lines)
+		}
+	}
+}

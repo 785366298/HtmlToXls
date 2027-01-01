@@ -357,17 +357,18 @@ func TestICCTextAndXYZTypes(t *testing.T) {
 	be.PutUint32(mluc[24:], 28)
 	mluc[29] = 'X'
 	for _, version := range []byte{2, 4} {
-		for _, tag := range []string{"desc", "cprt", "priv", "wtpt", "bkpt", "lumi"} {
+		for _, tag := range []string{"desc", "dmnd", "dmdd", "vued", "cprt", "priv", "wtpt", "bkpt", "lumi"} {
 			for _, data := range [][]byte{
-				[]byte("FAKE\x00\x00\x00\x00"), append([]byte("sf32"), make([]byte, 8)...),
+				[]byte("FAKE\x00\x00\x00\x00"), append([]byte("sf32"), make([]byte, 8)...), append([]byte("curv"), make([]byte, 8)...),
 				append([]byte("XYZ "), make([]byte, 16)...), append([]byte("XYZ "), make([]byte, 28)...), desc, []byte("text\x00\x00\x00\x00FAKE\x00"), mluc,
 			} {
 				kind := string(data[:4])
 				profile := testICCProfile(tag, data)
 				profile[8] = version
+				description := tag == "desc" || tag == "dmnd" || tag == "dmdd" || tag == "vued"
 				good := tag == "priv" || (tag == "wtpt" || tag == "bkpt" || tag == "lumi") && kind == "XYZ " && len(data) == 20 ||
-					version == 4 && (tag == "desc" || tag == "cprt") && kind == "mluc" ||
-					version == 2 && (tag == "desc" && kind == "desc" || tag == "cprt" && kind == "text")
+					version == 4 && (description || tag == "cprt") && kind == "mluc" ||
+					version == 2 && (description && kind == "desc" || tag == "cprt" && kind == "text")
 				checkICC(t, fmt.Sprintf("v%d %s %s", version, tag, kind), p, profile, good)
 			}
 		}
