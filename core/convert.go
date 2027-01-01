@@ -42,14 +42,14 @@ func (t *Output) Convert(input string, force bool, progress Progress) (Report, e
 	if e != nil || !src.Mode().IsRegular() {
 		return report, fmt.Errorf("无法读取输入文件")
 	}
-	inputFile, e := os.Open(input)
+	inputFile, e := openSnapshot(os.Open(input))
 	if e != nil {
-		return report, fmt.Errorf("无法打开输入文件")
+		return report, fmt.Errorf("无法打开输入文件：%w", e)
 	}
 	defer inputFile.Close()
 	opened, e := inputFile.Stat()
 	source := fileSnapshot{file: inputFile, info: opened}
-	if e != nil || !source.matches(src) {
+	if e != nil || !sameVersion(opened, src) {
 		return report, errInputChanged
 	}
 	if t.Exists() {

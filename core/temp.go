@@ -52,10 +52,10 @@ func (w *tempWriter) Write(p []byte) (int, error) {
 // Verify the final values of backfills byte for byte, hashing zeros in
 // their place to reproduce the original stream. Never trust a digest
 // obtained by reading the temporary path as the expected contents.
-func (w *tempWriter) checkTempContent(f *os.File, original os.FileInfo) error {
+func (w *tempWriter) checkTempContent(f *os.File, original os.FileInfo) (os.FileInfo, error) {
 	info, err := f.Stat()
 	if err != nil || !os.SameFile(info, original) || info.Size() != w.size {
-		return errTempChanged
+		return nil, errTempChanged
 	}
 	sort.Slice(w.fills, func(i, j int) bool { return w.fills[i].at < w.fills[j].at })
 	src := bufio.NewReaderSize(io.NewSectionReader(f, 0, w.size), 64<<10)
@@ -64,14 +64,14 @@ func (w *tempWriter) checkTempContent(f *os.File, original os.FileInfo) error {
 	var pos int64
 	for _, fill := range w.fills {
 		if fill.at < pos {
-			return errTempChanged
+			return nil, errTempChanged
 		}
 		if _, err := io.CopyN(h, src, fill.at-pos); err != nil {
-			return errTempChanged
+			return nil, errTempChanged
 		}
 		b := buf[:len(fill.data)]
 		if _, err := io.ReadFull(src, b); err != nil || !bytes.Equal(b, fill.data) {
-			return errTempChanged
+			return nil, errTempChanged
 		}
 		clear(b)
 		h.Write(b)
@@ -79,13 +79,10 @@ func (w *tempWriter) checkTempContent(f *os.File, original os.FileInfo) error {
 	}
 	n, err := io.Copy(h, src)
 	if err != nil || n != w.size-pos || !bytes.Equal(h.Sum(nil), w.digest.Sum(nil)) {
-		return errTempChanged
+		return nil, errTempChanged
 	}
-	now, err := f.Stat()
-	if err != nil || now.Size() != w.size || !info.ModTime().Equal(now.ModTime()) {
-		return errTempChanged
-	}
-	return nil
+	// Keep the pre-read version for the final check after all other I/O.
+	return info, nil
 }
 
 func newTempWriter(f *os.File) *tempWriter {

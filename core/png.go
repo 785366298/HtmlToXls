@@ -564,17 +564,16 @@ func (p *pngInfo) exifOK(d []byte) bool {
 			return false
 		}
 		// Either field can describe the channel count on its own. If
-		// present, both must agree and RGB needs at least three channels.
+		// present, both must agree. RGB and YCbCr need three components
+		// even when both fields default to one-bit samples.
 		if bitDepths != 0 && samples != 0 && bitDepths != samples {
 			return false
 		}
 		channels := max(bitDepths, samples)
-		if rgb {
+		if rgb || layout.ycbcr && stripOffsets.count != 0 && layout.compression <= 1 {
 			if channels != 0 && channels < 3 {
 				return false
 			}
-			// Without either field RGB still requires three samples,
-			// each at the TIFF default depth of one bit.
 			channels = max(3, channels)
 		}
 		// Equal counts alone also accept two missing arrays. In a thumbnail
@@ -912,6 +911,14 @@ func iccDirectoryOK(d []byte, color int) bool {
 			}
 		case "rTRC", "gTRC", "bTRC", "kTRC":
 			if !iccCurveOK(value) {
+				return false
+			}
+		case "view", "meas": // Viewing and measurement conditions.
+			if kind != tag || size != 36 || be.Uint32(value[4:]) != 0 {
+				return false
+			}
+		case "tech": // A single four-byte technology signature.
+			if kind != "sig " || size != 12 || be.Uint32(value[4:]) != 0 {
 				return false
 			}
 		case "chad": // 3 x 3 chromatic adaptation matrix.

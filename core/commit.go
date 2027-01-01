@@ -19,8 +19,8 @@ type fileSnapshot struct {
 	sum  [sha256.Size]byte
 }
 
-func (s *fileSnapshot) matches(info os.FileInfo) bool {
-	return os.SameFile(s.info, info) && s.info.Size() == info.Size() && s.info.ModTime().Equal(info.ModTime())
+func sameVersion(a, b os.FileInfo) bool {
+	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 }
 
 // Bound the read even if another process keeps appending. On the first
@@ -41,7 +41,7 @@ func (s *fileSnapshot) digest(dst io.Writer) ([sha256.Size]byte, error) {
 	if err != nil {
 		return sum, err
 	}
-	if n != size || !s.matches(now) {
+	if n != size || !sameVersion(s.info, now) {
 		return sum, errors.New("读取期间文件已改变")
 	}
 	h.Sum(sum[:0])
@@ -49,6 +49,13 @@ func (s *fileSnapshot) digest(dst io.Writer) ([sha256.Size]byte, error) {
 }
 
 func (s *fileSnapshot) unchanged() bool {
+	// Observe ctime only across the final read and publication checks.
+	// Metadata may have settled since the original snapshot was taken.
+	before, err := s.file.Stat()
+	if err != nil || !sameVersion(s.info, before) {
+		return false
+	}
+	s.info = before
 	sum, err := s.digest(nil)
 	return err == nil && sum == s.sum
 }
@@ -108,12 +115,12 @@ func (t *Output) inspect() error {
 	if !dest.Mode().IsRegular() {
 		return fmt.Errorf("目标不是普通文件")
 	}
-	t.old.file, err = t.root.Open(t.name)
+	t.old.file, err = openSnapshot(t.root.Open(t.name))
 	if err != nil {
 		return fmt.Errorf("无法检查已有目标：%w", err)
 	}
 	t.old.info, err = t.old.file.Stat()
-	if err != nil || !t.old.matches(dest) {
+	if err != nil || !sameVersion(t.old.info, dest) {
 		return errTargetChanged
 	}
 	t.old.sum, err = t.old.digest(nil)
@@ -155,7 +162,7 @@ func (t *Output) checkDestination() error {
 	}
 	if t.Exists() {
 		dest, err := t.root.Lstat(t.name)
-		if err != nil || !t.old.matches(dest) {
+		if err != nil || !sameVersion(t.old.info, dest) || !sameChangeTime(t.old.info, dest) {
 			return errTargetChanged
 		}
 	}
@@ -212,12 +219,6 @@ func (t *Output) publish(force bool, write func(io.WriteSeeker) error, input *fi
 	if progress != nil {
 		progress("正在核对文件内容…")
 	}
-	if input != nil && !input.unchanged() {
-		return errInputChanged
-	}
-	if t.Exists() && !t.old.unchanged() {
-		return errTargetChanged
-	}
 	if err := t.checkTemp(name, original); err != nil {
 		return err
 	}
@@ -226,17 +227,28 @@ func (t *Output) publish(force bool, write func(io.WriteSeeker) error, input *fi
 		return fmt.Errorf("无法复核临时工作簿：%w", err)
 	}
 	defer temp.Close()
-	if err := expected.checkTempContent(temp, original); err != nil {
+	verified, err := expected.checkTempContent(temp, original)
+	if err != nil {
 		return err
 	}
-	// Finish all large reads before rechecking path identities.
+	// A workbook can be much larger than its HTML. Rehash the input
+	// and approved target only after that entire read, even on volumes
+	// where two saves can have identical timestamps.
+	if input != nil && !input.unchanged() {
+		return errInputChanged
+	}
+	if t.Exists() && !t.old.unchanged() {
+		return errTargetChanged
+	}
+	// No more bulk reads or progress callbacks. Check all three paths
+	// again, including changes to already-read parts of the temp file.
+	if current, err := t.root.Lstat(name); err != nil || !sameVersion(verified, current) || !sameChangeTime(verified, current) {
+		return errTempChanged
+	}
 	if input != nil {
-		if current, err := os.Stat(input.file.Name()); err != nil || !input.matches(current) {
+		if current, err := os.Stat(input.file.Name()); err != nil || !sameVersion(input.info, current) || !sameChangeTime(input.info, current) {
 			return errInputChanged
 		}
-	}
-	if err := t.checkTemp(name, original); err != nil {
-		return err
 	}
 	if err := t.checkDestination(); err != nil {
 		return err

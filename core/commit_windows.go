@@ -13,21 +13,35 @@ var (
 	dosError    = ntdll.NewProc("RtlNtStatusToDosError")
 )
 
-// Deny write sharing from the final read through publication. The handle
-// refers to the file opened through the pinned directory, even on a move.
+// Reopen by handle, never by path. Refuse conflicting writers before
+// taking a snapshot and deny writes/deletes until the handle is closed.
+// Only the temp file needs delete access and sharing for publication.
+func reopenReadOnly(f *os.File, access, share uintptr) (*os.File, error) {
+	defer f.Close()
+	h, _, callErr := reopenFile.Call(f.Fd(), syscall.GENERIC_READ|syscall.SYNCHRONIZE|access, share, 0)
+	if syscall.Handle(h) == syscall.InvalidHandle {
+		return nil, callErr
+	}
+	return os.NewFile(h, f.Name()), nil
+}
+
+func openSnapshot(f *os.File, err error) (*os.File, error) {
+	if err != nil {
+		return nil, err
+	}
+	return reopenReadOnly(f, 0, syscall.FILE_SHARE_READ)
+}
+
+// Write sharing is denied for the lifetime of each verified handle.
+func sameChangeTime(a, b os.FileInfo) bool { return true }
+
 func (t *Output) openForPublish(name string) (*os.File, error) {
 	temp, err := t.root.Open(name)
 	if err != nil {
 		return nil, err
 	}
-	defer temp.Close()
 	const deleteAccess = 0x10000
-	const share = syscall.FILE_SHARE_READ | syscall.FILE_SHARE_DELETE
-	h, _, callErr := reopenFile.Call(temp.Fd(), syscall.GENERIC_READ|deleteAccess|syscall.SYNCHRONIZE, share, 0)
-	if syscall.Handle(h) == syscall.InvalidHandle {
-		return nil, callErr
-	}
-	return os.NewFile(h, temp.Name()), nil
+	return reopenReadOnly(temp, deleteAccess, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_DELETE)
 }
 
 // Use FileRenameInformation with ReplaceIfExists=false. Root.Rename always

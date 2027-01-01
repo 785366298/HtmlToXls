@@ -182,7 +182,7 @@ func fontAdvance(r rune, head bool) int {
 		return weight(1706, 1821)
 	case 'W':
 		return 1933
-	case 'Æ':
+	case 'Æ', 'Œ':
 		return unitsPerEm
 	case 'æ', 'ǽ', '%':
 		return 1821
@@ -190,6 +190,16 @@ func fontAdvance(r rune, head bool) int {
 		return 1251
 	case '!':
 		return weight(569, 682)
+	case 'β':
+		return weight(1178, 1250)
+	case 'π':
+		return weight(1413, 1568)
+	case 'φ':
+		return weight(1328, 1465)
+	case 'ω':
+		return weight(1599, 1730)
+	case '∆': // U+2206 INCREMENT, distinct from Greek capital delta.
+		return 1253
 	case 'μ':
 		return weight(1180, 1253)
 	case 'α':
@@ -261,10 +271,6 @@ func estimatedAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		return weight(1332, 1404), 0
 	case '∊':
 		return weight(950, 993), 0
-	case '∋':
-		return weight(1155, 1187), 0
-	case '∠':
-		return 1187, 0
 	case '∥':
 		return 663, 0
 	case '⊂', '⊃', '⊆', '⊇':
@@ -281,7 +287,7 @@ func estimatedAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		return 960, 0
 	case 'Ο', 'О':
 		return 1030, 0
-	case 'Т', '¿', '∆':
+	case 'Т', '¿':
 		return 815, 0
 	case 'М', '¼':
 		return 1100, 0
@@ -331,18 +337,10 @@ func estimatedAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		return weight(875, 960), 0
 	case 'З':
 		return weight(806, 836), 0
-	case 'β':
-		return weight(760, 815), 0
 	case 'µ': // Micro sign (U+00B5) has its own bold face.
 		return 762, 0
-	case 'ω':
-		return weight(1041, 1123), 0
-	case 'π':
-		return weight(919, 1021), 0
 	case 'δ':
 		return weight(742, 808), 0
-	case 'φ':
-		return weight(865, 954), 0
 	case 'χ':
 		return weight(699, 767), 0
 	case 'ε':
@@ -405,7 +403,7 @@ func estimatedAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		advance = 1250
 	case strings.ContainsRune("ɯɰɱ", r):
 		advance = 1100
-	case r == 'Œ' || r == '…' || r == '—':
+	case r == '…' || r == '—':
 		advance = 1325
 	case r == 'Ψ':
 		advance = 1110
@@ -422,7 +420,7 @@ func estimatedAdvance(r rune, head bool) (advance, flowAdjustment int) {
 	case r >= '⑪' && r <= '⑳':
 		// These use a full-em fallback in both weights.
 		return 1334, 0
-	case r == '∈' || r == '∉' || r == '∌' || r == '∍':
+	case r == '∉' || r == '∌' || r == '∍':
 		advance, flowAdjustment = 1155, 45
 	case r >= 0x2295 && r <= 0x229f || strings.ContainsRune("↤↦⇄⇆⇌", r):
 		advance, flowAdjustment = 1110, 90
@@ -450,6 +448,13 @@ func estimatedAdvance(r rune, head bool) (advance, flowAdjustment int) {
 // of an em, including in runs next to Arial-compatible glyphs.
 func symbolHundredthsEm(r rune, head bool) int {
 	switch r {
+	case '∠':
+		return 90
+	case '∈', '∋':
+		if head {
+			return 90
+		}
+		return 87
 	case '∝':
 		return 71
 	case '∴', '∵':

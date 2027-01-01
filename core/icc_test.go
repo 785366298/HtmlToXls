@@ -374,3 +374,36 @@ func TestICCTextAndXYZTypes(t *testing.T) {
 		}
 	}
 }
+
+func TestICCFixedConditionsAndTechnology(t *testing.T) {
+	p := singlePixelPNG(t, 2)
+	for _, version := range []byte{2, 4} {
+		for _, tc := range []struct {
+			tag, kind string
+			size      int
+		}{{"view", "view", 36}, {"meas", "meas", 36}, {"tech", "sig ", 12}} {
+			check := func(name string, data []byte, good bool) {
+				t.Helper()
+				profile := testICCProfile(tc.tag, data)
+				profile[8] = version
+				checkICC(t, fmt.Sprintf("v%d %s %s", version, tc.tag, name), p, profile, good)
+			}
+			value := make([]byte, tc.size)
+			copy(value, tc.kind)
+			if tc.tag == "tech" {
+				copy(value[8:], "dcam")
+			} else {
+				be.PutUint32(value[32:], 1)
+			}
+			check("complete", value, true)
+			check("truncated", value[:len(value)-4], false)
+			check("extra", append(bytes.Clone(value), 0, 0, 0, 0), false)
+			check("wrong type", append([]byte("XYZ "), make([]byte, 16)...), false)
+			wrong := bytes.Clone(value)
+			copy(wrong, "priv")
+			check("same length", wrong, false)
+			value[7] = 1
+			check("reserved", value, false)
+		}
+	}
+}

@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
@@ -370,4 +371,86 @@ func TestTempContentDuringWrite(t *testing.T) {
 	}
 	checkFile(t, dst, "FAKE-old")
 	noTemps(t, dir)
+}
+
+// Intercept the comparison at the end of the real temporary-file read.
+// No scheduling or filesystem timestamp granularity assumptions are needed.
+type editOnComparison struct {
+	hash.Hash
+	edit func()
+}
+
+func (h editOnComparison) Sum(prefix []byte) []byte {
+	h.edit()
+	return h.Hash.Sum(prefix)
+}
+
+func TestEditDuringTempVerification(t *testing.T) {
+	for _, mode := range []string{"target", "input-overwrite", "input-new"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			src, dst := filepath.Join(dir, "FAKE.html"), filepath.Join(dir, "FAKE.xls")
+			html, old := tableOf("FAKE-A"), "FAKE-old"
+			requireOK(t, os.WriteFile(src, []byte(html), 0600))
+			existing := mode != "input-new"
+			if existing {
+				requireOK(t, os.WriteFile(dst, []byte(old), 0600))
+			}
+			target, err := PrepareOutput(dst)
+			requireOK(t, err)
+			defer target.Close()
+			f, err := os.Open(src)
+			requireOK(t, err)
+			defer f.Close()
+			info, err := f.Stat()
+			requireOK(t, err)
+			input := fileSnapshot{file: f, info: info}
+			var data strings.Builder
+			input.sum, err = input.digest(&data)
+			requireOK(t, err)
+			book := parsed(t, data.String())
+			path, want := src, errInputChanged
+			if mode == "target" {
+				path, want = dst, errTargetChanged
+			}
+			edited := false
+			err = target.publish(existing, func(w io.WriteSeeker) error {
+				tw := w.(*tempWriter)
+				tw.digest = editOnComparison{tw.digest, func() {
+					before, e := os.Stat(path)
+					requireOK(t, e)
+					value := tableOf("FAKE-B")
+					if path == src {
+						html = value
+					} else {
+						value = "FAKE-new"
+						old = value
+					}
+					file, e := os.OpenFile(path, os.O_WRONLY, 0)
+					requireOK(t, e)
+					_, e = file.WriteAt([]byte(value), 0)
+					requireOK(t, e)
+					requireOK(t, file.Close())
+					requireOK(t, os.Chtimes(path, before.ModTime(), before.ModTime()))
+					after, e := os.Stat(path)
+					requireOK(t, e)
+					if !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+						t.Fatal("injection changed identity, size or mtime")
+					}
+					edited = true
+				}}
+				return book.Write(w)
+			}, &input, nil)
+			if !edited || !errors.Is(err, want) {
+				t.Fatalf("edited=%t, got %v, want %v", edited, err, want)
+			}
+			checkFile(t, src, html)
+			if existing {
+				checkFile(t, dst, old)
+			} else if _, err := os.Stat(dst); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unexpected output: %v", err)
+			}
+			noTemps(t, dir)
+		})
+	}
 }

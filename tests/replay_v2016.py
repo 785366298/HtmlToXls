@@ -27,8 +27,8 @@ def images():
     print("M1–M3 passed. 28 placeholders with no media, object or anchor and 8 intact originals.", dict(counts))
 
 
-def narrow(stem, pairs, *, archive=archive, out=out):
-    src = archive / "layout" / (stem+".html")
+def narrow(stem, pairs, *, archive=archive, out=out, folder="layout"):
+    src = archive / folder / (stem+".html")
     path, report = convert(stem, src.read_bytes())
     book, old = Book(path), Book(src.with_suffix(".xls"))
     assert book.strings == old.strings and book.media == old.media

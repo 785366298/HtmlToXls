@@ -32,8 +32,8 @@ def media():
     print("100 PNGs: 62 broken, 38 originals intact. Checked placeholders, counts, media, OBJ and anchors.")
 
 
-def illustrated(stem, archive=archive):
-    src = archive / "layout" / (stem+".html")
+def illustrated(stem, archive=archive, folder="layout"):
+    src = archive / folder / (stem+".html")
     path, report = convert(stem, src.read_bytes())
     book, old = Book(path), Book(src.with_suffix(".xls"))
     assert book.names == old.names and book.strings == old.strings and book.media == old.media
@@ -93,8 +93,8 @@ def boundaries():
           f"85 scaled long. Max short XLS/Calc error {max(errors):.5f} px, min gap {min(gaps):.5f} px.")
 
 
-def occlusion(stem="long18", count=66, *, archive=archive, out=out):
-    book = illustrated(stem, archive)
+def occlusion(stem="long18", count=66, *, archive=archive, out=out, folder="layout"):
+    book = illustrated(stem, archive, folder)
     moved = edit(book, "right", move_x)
     assert moved.sheets == book.sheets and len(book.sheets) == count
     for a, b in zip(book.anchors, moved.anchors, strict=True):
@@ -114,7 +114,7 @@ def occlusion(stem="long18", count=66, *, archive=archive, out=out):
             ink = sum(ImageChops.lighter(r, ImageChops.lighter(g, b)).histogram()[:40])
         else:
             ink = sum(ImageChops.darker(r, ImageChops.darker(g, b)).histogram()[216:])
-        assert ink == 0, (row["case"], ink)
+        assert ink == 0, (stem, i, ink)
     print(f"{count} long pages: moving the image horizontally exposed no text at 144 dpi.")
 
 

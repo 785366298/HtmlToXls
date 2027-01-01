@@ -862,16 +862,20 @@ check_panels("mixed-latin", labels, head_start, word_pairs, scaled_pages, 0, 49)
 
 # A small error in a mixed pair can double or halve the line count.
 # Vary only the N/H in the penultimate printed line of each pair.
+def marker_panels(runs):
+    for a, n, sep, b, m in runs:
+        prefix = (a*n+sep+b*m+sep)*8+a*2
+        suffix = a*(n-3)+sep+b*(m-5)+"-END"
+        for h in (0, 96, 232):
+            word_pairs.append(len(labels)+1)
+            for marker in "NH":
+                if h == 232:
+                    scaled_pages[len(labels)+1] = 511-8-6-16*17
+                labels.append((prefix+marker+suffix, h, 1))
+
+
 labels, word_pairs, scaled_pages = [], [], {}
-for a, n, sep, b, m in [("D", 35, " ", "∝", 26), ("i", 96, "/", "μ", 38), ("A", 23, " ", "∝", 40)]:
-    prefix = (a*n+sep+b*m+sep)*8+a*2
-    suffix = a*(n-3)+sep+b*(m-5)+"-END"
-    for h in (0, 96, 232):
-        word_pairs.append(len(labels)+1)
-        for marker in "NH":
-            if h == 232:
-                scaled_pages[len(labels)+1] = 511-8-6-16*17
-            labels.append((prefix+marker+suffix, h, 1))
+marker_panels([("D", 35, " ", "∝", 26), ("i", 96, "/", "μ", 38), ("A", 23, " ", "∝", 40)])
 
 
 # Fixed synthetic inputs from the boundary sweep. Each group lists the
@@ -935,6 +939,48 @@ symbol_panels([
 ], lines=23)
 assert (len(labels), len(word_pairs), len(scaled_pages)) == (143, 9, 22)
 check_panels("mixed-symbols", labels, head_start, word_pairs, scaled_pages, 0, 109)
+
+# Mixed fallback symbols and Greek letters. Check original size for
+# 49 short labels, and sufficient clearance for 16 long labels.
+labels, word_pairs, scaled_pages = [], [], {}
+marker_panels([("W", 24, "-", "∠", 23), ("l", 116, " ", "∠", 20), ("l", 120, "-", "β", 29)])
+symbol_panels([
+    ("W", 26, " ", "∋", 22), ("W", 11, " ", "π", 48), ("W", 27, "-", "∆", 29),
+    ("W", 28, " ", "ω", 22), ("W", 30, "-", "Œ", 15), ("l", 57, "/", "∋", 35),
+    ("l", 116, "/", "∋", 20), ("l", 85, "-", "∈", 28), ("l", 89, "-", "∈", 27),
+    ("l", 107, "/", "π", 28), ("l", 72, " ", "∆", 45), ("l", 106, "/", "ω", 25),
+    ("l", 95, "-", "φ", 34), ("T", 41, "-", "∋", 21), ("T", 43, " ", "∈", 20),
+    ("T", 30, "-", "π", 36), ("T", 46, "/", "∆", 24), ("T", 17, " ", "φ", 51),
+    ("T", 39, "/", "Œ", 19), ("r", 71, " ", "∋", 23), ("r", 43, "/", "∈", 33),
+    ("r", 75, " ", "π", 27), ("r", 58, "-", "∆", 39), ("r", 51, " ", "ω", 34),
+    ("r", 47, "/", "φ", 42),
+])
+symbol_panels([
+    ("W", 24, "-", "∠", 23), ("l", 116, " ", "∠", 20), ("l", 120, "-", "β", 29),
+    ("l", 89, "-", "β", 41), ("T", 26, "/", "∠", 30), ("r", 60, "-", "∠", 26),
+    ("r", 38, "/", "β", 53),
+], lines=23)
+symbol_panels([
+    ("T", 33, " ", "β", 41),
+], lines=24)
+head_start = len(labels)
+symbol_panels([
+    ("W", 30, "-", "∈", 16), ("W", 27, "-", "β", 29), ("W", 15, " ", "∆", 48),
+    ("W", 23, "-", "φ", 30), ("W", 30, " ", "Œ", 14), ("l", 64, " ", "∈", 27),
+    ("l", 71, " ", "∈", 25), ("l", 81, "-", "π", 27), ("l", 101, "-", "ω", 18),
+    ("l", 38, " ", "φ", 46), ("l", 80, "/", "Œ", 19), ("l", 84, "/", "Œ", 18),
+    ("T", 45, "/", "∈", 16), ("T", 40, " ", "π", 25), ("T", 46, "/", "β", 24),
+    ("T", 41, " ", "ω", 22), ("T", 17, "/", "φ", 45), ("T", 44, "-", "Œ", 15),
+    ("r", 62, "-", "∈", 20), ("r", 67, "/", "π", 22), ("r", 56, "-", "β", 35),
+    ("r", 57, " ", "∆", 35), ("r", 28, "-", "φ", 45), ("r", 36, " ", "Œ", 27),
+])
+symbol_panels([
+    ("W", 27, "/", "∋", 19), ("W", 13, " ", "∠", 35), ("l", 101, "-", "∋", 17),
+    ("l", 52, "/", "∠", 32), ("T", 26, " ", "∋", 31), ("T", 43, "-", "∠", 19),
+    ("r", 46, "/", "∋", 28), ("r", 57, " ", "∠", 24),
+], lines=23)
+assert (len(labels), len(word_pairs), len(scaled_pages)) == (83, 9, 22)
+check_panels("mixed-greek", labels, head_start, word_pairs, scaled_pages, 0, 49)
 
 # Mixed progressive/sequential streams with several subsampling factors,
 # component modes and quantization tables. The original JPEG bytes must survive.

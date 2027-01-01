@@ -415,7 +415,7 @@ func TestMissingThumbnailData(t *testing.T) {
 	}
 }
 
-// Single-value TIFF entries for thumbnail directories sharing one payload.
+// TIFF entries for thumbnail directories sharing one payload.
 type thumbnailField struct {
 	tag, typ uint16
 	value    uint32
@@ -439,6 +439,9 @@ func thumbnailExif(order binary.ByteOrder, dirs [][]thumbnailField, payload []by
 			order.PutUint16(entry[2:], field.typ)
 			order.PutUint32(entry[4:], 1)
 			switch field.tag {
+			case 0x212: // Inline pair of equal horizontal and vertical factors.
+				order.PutUint32(entry[4:], 2)
+				order.PutUint16(entry[10:], uint16(field.value))
 			case 0x111, 0x201:
 				field.value = uint32(dataPos)
 			case 0x117, 0x202:
@@ -522,6 +525,42 @@ func TestRGBThumbnailDefaultSamples(t *testing.T) {
 					thumbnailField{0x116, 4, 4}, thumbnailField{0x117, 4, 0})
 				d := thumbnailExif(order, [][]thumbnailField{fields}, make([]byte, tc.length))
 				name := fmt.Sprintf("%v compression=%t width=%d length=%d", order, explicit, tc.width, tc.length)
+				checkPNGChunks(t, name, p, chunk("eXIf", d), tc.good)
+			}
+		}
+	}
+}
+
+func TestYCbCrThumbnailChannels(t *testing.T) {
+	p := singlePixelPNG(t, 2)
+	for _, order := range []binary.ByteOrder{le, be} {
+		for _, explicit := range []bool{false, true} {
+			for _, tc := range []struct {
+				sub, samples, length uint32
+				good                 bool
+			}{
+				// 8x4, one bit per component. One byte per luma row
+				// alone cannot describe either of the two chroma channels.
+				{1, 0, 4, false}, {1, 0, 11, false}, {1, 0, 12, true},
+				{1, 1, 12, false}, {1, 2, 12, false}, {1, 3, 12, true},
+				{2, 0, 5, false}, {2, 0, 6, true}, {2, 1, 6, false},
+				{2, 3, 5, false}, {2, 3, 6, true},
+				{0, 0, 5, false}, {0, 0, 6, true},
+			} {
+				fields := []thumbnailField{{0x100, 4, 8}, {0x101, 4, 4}}
+				if explicit {
+					fields = append(fields, thumbnailField{0x103, 3, 1})
+				}
+				fields = append(fields, thumbnailField{0x106, 3, 6}, thumbnailField{0x111, 4, 0})
+				if tc.samples != 0 {
+					fields = append(fields, thumbnailField{0x115, 3, tc.samples})
+				}
+				fields = append(fields, thumbnailField{0x116, 4, 4}, thumbnailField{0x117, 4, 0})
+				if tc.sub != 0 {
+					fields = append(fields, thumbnailField{0x212, 3, tc.sub})
+				}
+				d := thumbnailExif(order, [][]thumbnailField{fields}, make([]byte, tc.length))
+				name := fmt.Sprintf("%v explicit=%t sub=%d samples=%d length=%d", order, explicit, tc.sub, tc.samples, tc.length)
 				checkPNGChunks(t, name, p, chunk("eXIf", d), tc.good)
 			}
 		}
