@@ -38,6 +38,37 @@ type picture struct {
 }
 type imageBudget struct{ input, stored, pixels int }
 
+func (b *imageBudget) reservePixels(n int) bool {
+	if n > perPixels || b.pixels+n > bookPixels {
+		return false
+	}
+	b.pixels += n
+	return true
+}
+
+func jpegConfig(data []byte) image.Config {
+	var head jpegState
+	if head.check(data, true) == nil {
+		return image.Config{}
+	}
+	return image.Config{Width: head.width, Height: head.height}
+}
+
+// Call only after reserving the dimensions from the JPEG frame header.
+// The scan decoder also checks the exact EOI boundary and entropy padding.
+func validJPEG(data []byte) bool {
+	var info jpegState
+	checked := info.check(data, false)
+	if checked == nil {
+		return false
+	}
+	_, err := jpeg.Decode(bytes.NewReader(checked))
+	// Some valid component ratios cannot be rendered by the standard
+	// library. The independent scan decoder has verified all their blocks.
+	cause, unsupported := err.(jpeg.UnsupportedError)
+	return err == nil || unsupported && (cause == "luma/chroma subsampling ratio" || cause == "number of components")
+}
+
 func (b *Book) image(s *Sheet, c *Cell, src, alt string) string {
 	r := &b.Report
 	skip := func(reason *int) string {
@@ -93,24 +124,31 @@ func (b *Book) image(s *Sheet, c *Cell, src, alt string) string {
 	case "image/gif":
 		config, err = gif.DecodeConfig(rd)
 	default:
-		var head jpegState
-		if head.check(data, true) == nil {
-			return skip(&r.Broken)
-		}
-		config.Width, config.Height = head.width, head.height
+		config = jpegConfig(data)
 	}
 	if err != nil || config.Width <= 0 || config.Height <= 0 {
 		return skip(&r.Broken)
 	}
-	pixels := config.Width * config.Height
-	if pixels > perPixels || b.images.pixels+pixels > bookPixels {
+	if !b.images.reservePixels(config.Width * config.Height) {
 		return skip(&r.Limit)
 	}
-	b.images.pixels += pixels
 	switch kind {
 	case "image/png":
-		if !checkPNG(data) {
+		var info pngInfo
+		if !info.checkPNG(data) {
 			return skip(&r.Broken)
+		}
+		for _, thumb := range info.thumbnails {
+			cfg := jpegConfig(thumb)
+			if cfg.Width == 0 {
+				return skip(&r.Broken)
+			}
+			if !b.images.reservePixels(cfg.Width * cfg.Height) {
+				return skip(&r.Limit)
+			}
+			if !validJPEG(thumb) {
+				return skip(&r.Broken)
+			}
 		}
 		_, err = png.Decode(bytes.NewReader(data))
 	case "image/gif":
@@ -143,16 +181,8 @@ func (b *Book) image(s *Sheet, c *Cell, src, alt string) string {
 			data = out.Bytes()
 		}
 	default:
-		var info jpegState
-		checked := info.check(data, false)
-		if checked == nil {
+		if !validJPEG(data) {
 			return skip(&r.Broken)
-		}
-		_, err = jpeg.Decode(bytes.NewReader(checked))
-		// Some valid component ratios cannot be rendered by the standard
-		// library. The independent scan decoder has verified all their blocks.
-		if cause, ok := err.(jpeg.UnsupportedError); ok && (cause == "luma/chroma subsampling ratio" || cause == "number of components") {
-			err = nil
 		}
 	}
 	if err != nil {

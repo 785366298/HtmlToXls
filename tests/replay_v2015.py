@@ -13,17 +13,18 @@ archive = root / "audit-scratch-v2015/mirror/extra"
 out = root / "build/audit-v2015"
 out.mkdir(exist_ok=True)
 sys.path.insert(0, str(root / "audit-scratch-v208"))
-from base208 import Book, convert, dims, export, gridpos, lib, rasterpage, words
+from base208 import Book, convert, dims, gridpos, lib, rasterpage, words
+from calc_export import export
 
 lib.P = out
 
 
-def rows(stem):
+def rows(stem, archive=archive):
     with (archive / (stem + ".tsv")).open(encoding="utf-8") as f:
         return list(csv.DictReader(f, delimiter="\t"))
 
 
-def image(folder, name, ok, unsupported=0):
+def image(folder, name, ok, unsupported=0, *, archive=archive):
     src = (archive / folder / (name + ".html")).read_bytes()
     path, report = convert(name, src)
     book = Book(path)
@@ -54,15 +55,15 @@ def images():
     print("M5 passed. 2 unsupported text drawings, 2 broken GIFs, 2 unchanged PNG conversions.")
 
 
-def panels(stem, expected):
+def panels(stem, expected, *, archive=archive, out=out):
     src = archive / "layout" / (stem + ".html")
     path, report = convert(stem, src.read_bytes())
     book, old = Book(path), Book(src.with_suffix(".xls"))
     assert book.names == old.names and book.strings == old.strings and book.media == old.media
     assert len(book.sheets) == book.objs == old.objs == report[2] and report[4] == 0
-    pdf, = export([book])
-    xlsx, = export([book], "xlsx")
-    cases = zip(rows(stem), book.sheets, old.sheets, book.anchors, words(pdf), strict=True)
+    pdf, = export([path], "pdf", out / "calc", timeout=480)
+    xlsx, = export([path], "xlsx", out / "calc", timeout=480)
+    cases = zip(rows(stem, archive), book.sheets, old.sheets, book.anchors, words(pdf), strict=True)
     errors, gaps, long, fixed = [], [], [], []
     with ZipFile(xlsx) as z, (out / (stem + ".tsv")).open("w", encoding="utf-8") as f:
         emit = csv.writer(f, delimiter="\t").writerow

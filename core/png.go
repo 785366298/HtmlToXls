@@ -92,14 +92,24 @@ func exifCommentOK(d []byte) bool {
 	return false
 }
 
-// The JPEG thumbnail in IFD1 is described by two LONG fields whose values
-// are offsets and lengths relative to the eXIf payload. Checking each field's
-// own storage does not prove that the combined byte range exists.
-func exifThumbnailOK(offset, length uint32, total int) bool {
-	if offset < 8 || length == 0 {
-		return false
+// StripOffsets and StripByteCounts can independently use SHORT or LONG.
+// Keep the original slices so even shared TIFF arrays need no expansion.
+type exifNumbers struct {
+	data          []byte
+	count, stride int
+}
+
+func (a exifNumbers) at(i int, order binary.ByteOrder) uint32 {
+	b := a.data[i*a.stride:]
+	if a.stride == 2 {
+		return uint32(order.Uint16(b))
 	}
-	return uint64(offset)+uint64(length) <= uint64(total)
+	return order.Uint32(b)
+}
+
+// The field's own storage and the byte range it points to are distinct.
+func exifThumbnailOK(offset, length uint32, total int) bool {
+	return offset >= 8 && length != 0 && uint64(offset)+uint64(length) <= uint64(total)
 }
 
 // The three unsigned RATIONALs may include fractional degrees or minutes.
@@ -279,7 +289,13 @@ func exifFieldOK(parent, tag uint16, typ, count int, value []byte, order binary.
 	return true
 }
 
-func exifOK(d []byte) bool {
+// Defer JPEG decoding until the PNG structure and all TIFF directories
+// have been checked. The caller charges pixels to the same book as the PNG.
+type pngInfo struct {
+	thumbnails [][]byte
+}
+
+func (p *pngInfo) exifOK(d []byte) bool {
 	if len(d) < 14 {
 		return false
 	}
@@ -304,12 +320,14 @@ func exifOK(d []byte) bool {
 	queue := []directory{{offset(4), 0, false}}
 	seen := map[int]bool{}
 	type region struct {
-		start, end                  int
-		directory, ascii, subsecond bool
+		start, end                        int
+		directory, ascii, subsecond, jpeg bool
 	}
 	var regions []region
 	sizes := [...]int{0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8, 4}
 	remaining := len(d) / 12
+	// Bound the total work if many IFDs reuse the same strip arrays.
+	remainingStrips := len(d) / 2
 	for len(queue) > 0 {
 		pos, parent, thumbnail := queue[0].pos, queue[0].parent, queue[0].thumbnail
 		queue = queue[1:]
@@ -329,6 +347,7 @@ func exifOK(d []byte) bool {
 		rgb := false
 		var thumbnailOffset, thumbnailLength uint32
 		hasThumbnailField := false
+		var stripOffsets, stripLengths exifNumbers
 		for j := 0; j < n; j++ {
 			tag, typ := order.Uint16(d[pos:]), int(order.Uint16(d[pos+2:]))
 			if j > 0 && tag <= previous || typ == 0 || typ >= len(sizes) {
@@ -360,15 +379,28 @@ func exifOK(d []byte) bool {
 			if typ == 2 && d[at+size-1] != 0 || !exifFieldOK(parent, tag, typ, count, d[at:at+size], order) {
 				return false
 			}
-			if thumbnail && (tag == 0x0201 || tag == 0x0202) {
-				if typ != 4 || count != 1 {
-					return false
-				}
-				hasThumbnailField = true
-				if tag == 0x0201 {
-					thumbnailOffset = order.Uint32(d[at:])
-				} else {
-					thumbnailLength = order.Uint32(d[at:])
+			if thumbnail {
+				switch tag {
+				case 0x0201, 0x0202: // JPEGInterchangeFormat, JPEGInterchangeFormatLength
+					if typ != 4 || count != 1 {
+						return false
+					}
+					hasThumbnailField = true
+					if tag == 0x0201 {
+						thumbnailOffset = order.Uint32(d[at:])
+					} else {
+						thumbnailLength = order.Uint32(d[at:])
+					}
+				case 0x0111, 0x0117:
+					if typ != 3 && typ != 4 {
+						return false
+					}
+					values := exifNumbers{d[at : at+size], count, sizes[typ]}
+					if tag == 0x0111 {
+						stripOffsets = values
+					} else {
+						stripLengths = values
+					}
 				}
 			}
 			if parent == 0 {
@@ -414,7 +446,18 @@ func exifOK(d []byte) bool {
 			if !exifThumbnailOK(thumbnailOffset, thumbnailLength, len(d)) {
 				return false
 			}
-			regions = append(regions, region{start: int(thumbnailOffset), end: int(thumbnailOffset) + int(thumbnailLength)})
+			regions = append(regions, region{start: int(thumbnailOffset), end: int(thumbnailOffset) + int(thumbnailLength), jpeg: true})
+		}
+		if stripOffsets.count != stripLengths.count || stripOffsets.count > remainingStrips {
+			return false
+		}
+		remainingStrips -= stripOffsets.count
+		for i := range stripOffsets.count {
+			start, length := stripOffsets.at(i, order), stripLengths.at(i, order)
+			if !exifThumbnailOK(start, length, len(d)) {
+				return false
+			}
+			regions = append(regions, region{start: int(start), end: int(start) + int(length)})
 		}
 		// Either field can describe the channel count on its own. If
 		// present, both must agree and RGB needs at least three channels.
@@ -432,6 +475,7 @@ func exifOK(d []byte) bool {
 	// an IFD, including one discovered later through a subdirectory pointer.
 	sort.Slice(regions, func(i, j int) bool { return regions[i].start < regions[j].start })
 	dirEnd, valueEnd, asciiEnd, subsecondEnd := 0, 0, 0, 0
+	jpegBudget, lastJPEG := len(d), region{}
 	for _, r := range regions {
 		if r.start < dirEnd || r.directory && r.start < valueEnd {
 			return false
@@ -440,6 +484,16 @@ func exifOK(d []byte) bool {
 			dirEnd = r.end
 		} else {
 			valueEnd = max(valueEnd, r.end)
+			// Decode a shared thumbnail once and bound the bytes scanned
+			// if directories give overlapping but distinct JPEG ranges.
+			if r.jpeg && r != lastJPEG {
+				jpegBudget -= r.end - r.start
+				if jpegBudget < 0 {
+					return false
+				}
+				p.thumbnails = append(p.thumbnails, d[r.start:r.end])
+				lastJPEG = r
+			}
 			// Scan shared ASCII storage only once, even if many fields
 			// reference overlapping substrings of the same large value.
 			if r.ascii && r.end > asciiEnd {
@@ -693,7 +747,18 @@ func iccDirectoryOK(d []byte, color int) bool {
 				textSizes[offset] = size
 			}
 		}
-		switch string(d[pos : pos+4]) {
+		tag := string(d[pos : pos+4])
+		switch tag {
+		case "desc", "cprt":
+			// Validate the signature even when another tag already checked
+			// the contents of this exact payload.
+			legacy := "desc"
+			if tag == "cprt" {
+				legacy = "text"
+			}
+			if !(kind == legacy && d[8] != 4 || kind == "mluc" && d[8] != 2) {
+				return false
+			}
 		case "rXYZ", "gXYZ", "bXYZ":
 			if kind != "XYZ " || size != 20 {
 				return false
@@ -719,7 +784,7 @@ func iccDirectoryOK(d []byte, color int) bool {
 	return true
 }
 
-func checkPNG(d []byte) bool {
+func (p *pngInfo) checkPNG(d []byte) bool {
 	if len(d) < 45 || string(d[:8]) != "\x89PNG\r\n\x1a\n" {
 		return false
 	}
@@ -863,7 +928,7 @@ func checkPNG(d []byte) bool {
 				return false
 			}
 		case "eXIf":
-			if !exifOK(b) {
+			if !p.exifOK(b) {
 				return false
 			}
 		case "sPLT":

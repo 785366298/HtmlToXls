@@ -125,7 +125,7 @@ const lineScale = 100
 // A bold stem does not add the same percentage to each glyph. In
 // particular two words of narrow letters can fit side by side only in
 // regular weight. Use separate advances for the measured faces.
-func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
+func segmentAdvance(r rune, head bool, end byte) (advance, flowAdjustment int) {
 	weight := func(regular, bold int) int {
 		if head {
 			return bold
@@ -152,20 +152,35 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		return weight(665, 742), 0
 	case 'z':
 		return 665, 0
-	// Calibrate repeated narrow letters at the hyphen wrap boundary.
-	// Rounding each advance up costs an entire line on long pairs.
-	case 'f', 't':
-		return weight(369, 444), 0
-	case 'I':
-		return 369, 0
-	case 'i':
-		return weight(293, 369), 0
+	// Calc's break point depends on whether the separator is kept.
+	// Over a pair of long, narrow runs even 0.01 px per letter matters.
+	// Regular i/j/l fit 196 per pair with a space, 195 with hyphens,
+	// and 194 with slashes in the default 582 px text area.
+	case 'i', 'j', 'l':
+		if !head {
+			if end == '-' || end == '/' {
+				return 293, 0
+			}
+			return 294, 0
+		}
+		fallthrough
+	case 'I', 'f', 't':
+		if head && (r == 'f' || r == 't') {
+			return 440, 0
+		}
+		switch end {
+		case '-':
+			return 369, 0
+		case '/':
+			return weight(367, 366), 0
+		}
+		return 367, 0
 	case 'ŧ', '[', ']', '!', ':', ';':
 		return weight(370, 445), 0
 	case '.', ',', 'î', 'í', 'ì', 'ï':
 		return 370, 0
 	case 'r':
-		return weight(440, 516), 0
+		return weight(440, 515), 0
 	case '(', ')', '-':
 		// A retained hyphen takes 4.44 px. A slash also needs room
 		// for the following glyph, accounted for in wrappedLines.
@@ -184,14 +199,16 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		return weight(889, 930), 0
 	// Calibrated at the wrap boundaries of consecutive symbol runs
 	// in Calc. Some neighboring signs use different fallback faces.
-	case '≅', '∼', '∽', '∓', '∗':
+	case '∼', '∽', '∗':
 		return 1119, 0
+	case '≅', '∓':
+		return 1109, 0
 	case '∣':
-		return 665, 0
+		return 663, 0
 	case '≢':
-		return 1334, 0
+		return 1332, 0
 	case '≔':
-		return weight(1334, 1404), 0
+		return weight(1332, 1404), 0
 	case '∝':
 		return 938, 0
 	case '≡':
@@ -214,21 +231,19 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 		return weight(1155, 1135), 0
 	case '№':
 		return weight(1430, 1486), 0
-	case 'j', 'l':
-		return weight(294, 370), 0
-	case 'A':
-		return weight(889, 955), 0
-	case 'X':
-		return 889, 0
-	case 'C':
+	case 'A', 'B', 'K', 'Á':
+		return weight(885, 955), 0
+	case 'X', 'E', 'P', 'S', 'V', 'Y':
+		return 885, 0
+	case 'C', 'H', 'N', 'Ç':
 		return 955, 0
 	case 'W':
 		return 1250, 0
-	case 'B', 'K', 'Å', 'Á', 'À', 'Â', 'Ã', 'Ä', 'Δ', 'В':
+	case 'Å', 'À', 'Â', 'Ã', 'Ä', 'Δ', 'В':
 		return weight(900, 963), 0
-	case 'E', 'P', 'S', 'V', 'Y', 'Ε', 'É', 'È', 'Ê', 'Ë':
+	case 'Ε', 'É', 'È', 'Ê', 'Ë':
 		return 900, 0
-	case 'D', 'H', 'N', 'R', 'U', 'Π', 'Я', 'Ç', 'Ñ', 'Ü', 'Ù':
+	case 'D', 'R', 'U', 'Π', 'Я', 'Ñ', 'Ü', 'Ù':
 		return 960, 0
 	case 'w':
 		return weight(960, 1040), 0
@@ -287,7 +302,7 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 	case 'З':
 		return weight(806, 836), 0
 	case 'α':
-		return weight(772, 818), 0
+		return weight(768, 812), 0
 	case 'β':
 		return weight(760, 815), 0
 	case 'µ': // Micro sign (U+00B5) has its own bold face.
@@ -392,7 +407,7 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 	case r >= 0x2295 && r <= 0x229f || strings.ContainsRune("↤↦⇄⇆⇌", r):
 		advance, flowAdjustment = 1110, 90
 	case r == '↑' || r == '↓':
-		return 665, weight(185, 270)
+		return 663, weight(187, 272)
 	case r == '✓':
 		advance, flowAdjustment = 1110, 40
 	case r == '←' || r == '→':
@@ -414,7 +429,7 @@ func segmentAdvance(r rune, head bool) (advance, flowAdjustment int) {
 func segmentWidth(s string, width int, head bool) int {
 	advance, flowAdjustment := 0, 0
 	for _, r := range s {
-		a, adjustment := segmentAdvance(r, head)
+		a, adjustment := segmentAdvance(r, head, s[len(s)-1])
 		advance += a
 		flowAdjustment += adjustment
 	}
@@ -477,10 +492,10 @@ func wrappedLines(c *Cell, width int, head bool) int {
 				place(word[start:i], gap, 0)
 				start, gap = i, 0
 			}
-			// Calc can wrap between repeated numero signs, even when
+			// Calc can wrap within runs of № and ∓, even when
 			// the next whole run would not fit in the remaining space.
-			numeroBreak := r == '№' && strings.HasPrefix(word[i+len("№"):], "№")
-			if han || numeroBreak || r == '-' || r == '/' || r == '‐' || r == '–' || r == '—' {
+			repeatBreak := (r == '№' || r == '∓') && strings.HasPrefix(word[i+utf8.RuneLen(r):], string(r))
+			if han || repeatBreak || r == '-' || r == '/' || r == '‐' || r == '–' || r == '—' {
 				end := i + utf8.RuneLen(r)
 				// A run of en dashes stays together at a space boundary.
 				if r == '–' && strings.HasPrefix(word[end:], "–") {
@@ -493,8 +508,8 @@ func wrappedLines(c *Cell, width int, head bool) int {
 				reserve := 0
 				if r == '/' && end < len(word) {
 					next, _ := utf8.DecodeRuneInString(word[end:])
-					advance, _ := segmentAdvance(next, head)
-					slash, _ := segmentAdvance(r, head)
+					advance, _ := segmentAdvance(next, head, 0)
+					slash, _ := segmentAdvance(r, head, 0)
 					reserve = max(0, advance-slash)
 				}
 				place(word[start:end], gap, reserve)

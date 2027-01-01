@@ -202,6 +202,7 @@ func TestPNGICCPayloads(t *testing.T) {
 	}
 	// Sharing a complete mluc table must not consume the budget twice.
 	shared := testICCProfile("desc", nil)
+	shared[8] = 4
 	be.PutUint32(shared[128:], 2)
 	be.PutUint32(shared[136:], 156)
 	be.PutUint32(shared[140:], uint32(len(text)))
@@ -209,6 +210,12 @@ func TestPNGICCPayloads(t *testing.T) {
 	copy(shared[144:], "cprt")
 	shared = append(shared, text...)
 	checkICC(t, "shared mluc", p, shared, true)
+	// A private alias first in the directory cannot authorize the
+	// same payload for a standard v2 copyright tag.
+	alias := bytes.Clone(shared)
+	alias[8] = 2
+	copy(alias[132:], "priv")
+	checkICC(t, "v2 copyright shares private mluc", p, alias, false)
 	be.PutUint32(shared[152:], uint32(len(text)-2))
 	checkICC(t, "short shared mluc", p, shared, false)
 
@@ -326,5 +333,36 @@ func TestICCLegacyText(t *testing.T) {
 		bad := bytes.Clone(full)
 		bad[pos] = 1
 		check("desc", "missing optional terminator", bad, false)
+	}
+}
+
+func TestICCTextTagTypes(t *testing.T) {
+	p := singlePixelPNG(t, 2)
+	desc := make([]byte, 95)
+	copy(desc, "desc")
+	be.PutUint32(desc[8:], 5)
+	copy(desc[12:], "FAKE")
+	mluc := make([]byte, 30)
+	copy(mluc, "mluc")
+	be.PutUint32(mluc[8:], 1)
+	be.PutUint32(mluc[12:], 12)
+	copy(mluc[16:], "enUS")
+	be.PutUint32(mluc[20:], 2)
+	be.PutUint32(mluc[24:], 28)
+	mluc[29] = 'X'
+	for _, version := range []byte{2, 4} {
+		for _, tag := range []string{"desc", "cprt", "priv"} {
+			for _, data := range [][]byte{
+				[]byte("FAKE\x00\x00\x00\x00"), append([]byte("sf32"), make([]byte, 8)...),
+				append([]byte("XYZ "), make([]byte, 16)...), desc, []byte("text\x00\x00\x00\x00FAKE\x00"), mluc,
+			} {
+				kind := string(data[:4])
+				profile := testICCProfile(tag, data)
+				profile[8] = version
+				good := tag == "priv" || version == 4 && kind == "mluc" ||
+					version == 2 && (tag == "desc" && kind == "desc" || tag == "cprt" && kind == "text")
+				checkICC(t, fmt.Sprintf("v%d %s %s", version, tag, kind), p, profile, good)
+			}
+		}
 	}
 }

@@ -695,21 +695,7 @@ func TestSymbolPairBoundaries(t *testing.T) {
 		{"≪≫", [3]int{41, 41, 40}, [3]int{41, 41, 40}},
 		{"∅", [3]int{50, 49, 48}, [3]int{50, 50, 49}},
 	} {
-		for _, g := range tc.glyphs {
-			for weight, limits := range [][3]int{tc.regular, tc.bold} {
-				for j, sep := range []string{" ", "-", "/"} {
-					limit := limits[j]
-					for _, n := range []int{limit, limit + 1} {
-						a, b := strings.Repeat(string(g), n/2), strings.Repeat(string(g), n-n/2)
-						txt := strings.Repeat(a+sep+b+sep, 11) + a + sep + "N" + strings.Repeat(string(g), n-n/2-5) + "-END"
-						lines := wrappedLines(&Cell{Text: txt}, 582, weight == 1)
-						if n == limit && (lines < 12 || lines > 13) || n > limit && (lines < 23 || lines > 24) {
-							t.Errorf("%c total=%d limit=%d sep=%q bold=%t: got %d lines", g, n, limit, sep, weight == 1, lines)
-						}
-					}
-				}
-			}
-		}
+		checkPairBoundaries(t, tc.glyphs, tc.regular, tc.bold, 0)
 	}
 }
 
@@ -721,9 +707,9 @@ func TestMixedWrapThresholds(t *testing.T) {
 		regular, bold int
 	}{
 		{"A", 64, 60}, {"X", 64, 64}, {"C", 60, 60}, {"I", 155, 155},
-		{"t", 155, 129}, {"f", 155, 129}, {"r", 130, 111}, {"i", 195, 155},
+		{"t", 155, 130}, {"f", 155, 130}, {"r", 130, 111}, {"i", 195, 155},
 		{"W", 45, 45}, {"α", 74, 70}, {"ω", 55, 51}, {"θ", 77, 80},
-		{"↑", 86, 86}, {"≢", 42, 42}, {"≔", 42, 40},
+		{"↑", 86, 86}, {"≢", 43, 43}, {"≔", 43, 40},
 	} {
 		for weight, limit := range []int{tc.regular, tc.bold} {
 			for _, n := range []int{limit, limit + 1} {
@@ -751,5 +737,80 @@ func TestMixedWrapThresholds(t *testing.T) {
 	s.layout()
 	if top := float64(s.pictures[0].anchor[3]*s.heights[0]) / 256; top < 21*16 {
 		t.Fatalf("long suffix only received %.2f px", top)
+	}
+}
+
+// In Calc these unequal pairs fit up to different totals for a space, a
+// retained hyphen and a slash. Test one more letter too: overpacking can
+// hide an entire line even though the shared string is still complete.
+func TestUnequalWrapBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		glyphs        string
+		regular, bold [3]int
+	}{
+		{"ijl", [3]int{196, 195, 194}, [3]int{157, 155, 155}},
+		{"I", [3]int{157, 155, 155}, [3]int{157, 155, 155}},
+		{"ft", [3]int{157, 155, 155}, [3]int{131, 130, 129}},
+		{"r", [3]int{131, 130, 129}, [3]int{112, 111, 110}},
+		{"ABKÁ", [3]int{65, 64, 64}, [3]int{60, 60, 59}},
+		{"XEPSVY", [3]int{65, 64, 64}, [3]int{65, 64, 64}},
+		{"CHNÇ", [3]int{60, 60, 59}, [3]int{60, 60, 59}},
+		{"α", [3]int{75, 74, 74}, [3]int{71, 70, 69}},
+		{"↑∣", [3]int{87, 86, 85}, [3]int{87, 86, 85}},
+		{"≅", [3]int{52, 51, 50}, [3]int{52, 51, 50}},
+		{"≢", [3]int{43, 43, 42}, [3]int{43, 43, 42}},
+		{"≔", [3]int{43, 43, 42}, [3]int{41, 40, 39}},
+	} {
+		checkPairBoundaries(t, tc.glyphs, tc.regular, tc.bold, 1)
+	}
+}
+
+func checkPairBoundaries(t *testing.T, glyphs string, regular, bold [3]int, skew int) {
+	t.Helper()
+	for _, g := range glyphs {
+		for weight, limits := range [][3]int{regular, bold} {
+			for i, sep := range []string{" ", "-", "/"} {
+				for _, total := range []int{limits[i], limits[i] + 1} {
+					n := total/2 - skew
+					a, b := strings.Repeat(string(g), n), strings.Repeat(string(g), total-n)
+					c := Cell{Text: strings.Repeat(a+sep+b+sep, 11) + a + sep + "N" + strings.Repeat(string(g), total-n-5) + "-END"}
+					got := wrappedLines(&c, 582, weight == 1)
+					if total == limits[i] && (got < 12 || got > 13) || total > limits[i] && (got < 23 || got > 24) {
+						t.Errorf("%c total=%d sep=%q bold=%t: got %d lines", g, total, sep, weight == 1, got)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestNarrowSpaceTextAndPicture(t *testing.T) {
+	a, b := strings.Repeat("i", 97), strings.Repeat("i", 100)
+	for _, runs := range []int{18, 24} {
+		for _, ph := range []int{0, 96, 232} {
+			text := strings.Repeat(a+" "+b+" ", runs/2-1) + a + " N" + b[5:] + "-END"
+			c := Cell{Across: 1, Down: 1, Text: text, pixels: textPixels(text)}
+			if ph > 0 {
+				c.images = []picture{{media: &media{w: 96, h: ph}}}
+			}
+			s := Sheet{Columns: 1, Rows: [][]Cell{{c}}, count: len(c.images)}
+			s.layout()
+			if got := wrappedLines(&c, 582, false); got != runs {
+				t.Errorf("%d segments, image height %d: %d lines", runs, ph, got)
+			}
+			height := s.heights[0]
+			if ph == 0 {
+				if height < runs*20 {
+					t.Errorf("%d segments: row only %d px", runs, height)
+				}
+				continue
+			}
+			anchor := s.pictures[0].anchor
+			top := float64(anchor[3]*height) / 256
+			h := float64((anchor[7]-anchor[3])*height) / 256
+			if top < float64(runs*15) || ph == 96 && math.Abs(h-96) > 1 || ph == 232 && h >= 231 {
+				t.Errorf("%d segments, image height %d: top %.2f height %.2f", runs, ph, top, h)
+			}
+		}
 	}
 }

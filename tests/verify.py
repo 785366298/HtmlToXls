@@ -159,7 +159,7 @@ def page_text(page):
 
 def render(pdf, page, dpi):
     data = subprocess.check_output(["pdftoppm", "-r", str(dpi), "-f", str(page),
-                                    "-l", str(page), "-singlefile", pdf], timeout=15)
+                                    "-l", str(page), "-singlefile", pdf], timeout=60)
     return Image.open(io.BytesIO(data)).convert("RGB")
 
 
@@ -167,8 +167,13 @@ def xml(z, path):
     return ET.fromstring(z.read("xl/"+path+".xml"))
 
 
-def grid(z, index):
-    shared = ["".join(si.itertext()) for si in xml(z, "sharedStrings")]
+def shared_strings(z):
+    return ["".join(si.itertext()) for si in xml(z, "sharedStrings")]
+
+
+def grid(z, index, shared=None):
+    if shared is None:
+        shared = shared_strings(z)
     sheet = xml(z, "worksheets/sheet"+str(index))
     result = {}
     for c in sheet.findall(".//{*}c"):
@@ -472,6 +477,18 @@ for g, n, m, sep in [
         word_pairs.append(len(labels)+1)
         labels.extend((prefix+letter+g*m+"-END",h,down) for letter in "NH")
 assert len(labels)-fallback_start == 2*30
+# 97 and 100 regular i's separated by a space need two lines. Change
+# the last word for plain and square cases, and the word under the old
+# tall picture for the final pair. Text extraction alone misses clipping.
+a, b = "i"*97, "i"*100
+for runs in (18, 24):
+    for height in (0, 96):
+        word_pairs.append(len(labels)+1)
+        prefix = (a+" "+b+" ")*(runs//2-1)+a+" "
+        labels.extend((prefix+letter+b[5:]+"-END",height,1) for letter in "NH")
+word_pairs.append(len(labels)+1)
+scaled_pages = {len(labels)+1, len(labels)+2}
+labels.extend(((a+" "+b+" ")*11+a[:4]+letter+a[7:]+" N"+b[5:]+"-END",232,1) for letter in "NH")
 previous_pairs = len(word_pairs)
 panel_cases = 0
 for bold in (False, True):
@@ -522,6 +539,27 @@ for bold in (False, True):
         label = (g*n+sep+g*m+sep)*11+g*n+sep+"N"+g*(m-5)+"-END"
         labels.append((label, 232, 1))
         panel_cases += 1
+    # Unequal runs that previously shrank the picture in 49 body and
+    # 57 header cells. Check all 106 even without the archived probes.
+    unequal = [("↑∣",42,45," "), ("≅∓",25,27," "), ("∓",25,27,"-"), ("∓",24,27,"/")]
+    if bold:
+        unequal += [
+            ("XEPSVY",31,34," "), ("X",31,33,"/"), ("Ii",77,80," "), ("Ii",76,79,"/"),
+            ("ft",64,66,"-"), ("ft",64,66," "), ("ft",63,66,"/"), ("r",55,57," "),
+            ("α",34,37," "), ("≢",20,23,"-"), ("jl",76,79,"-"), ("jl",77,79," "),
+            ("jl",76,78,"/"), ("BKHNÁÇ",29,31,"-"), ("BKÁ",29,31," "), ("BKHNÁÇ",28,31,"/"),
+            ("EPSVY",31,33,"-"), ("EPSVY",30,33,"/")]
+    else:
+        unequal += [
+            ("AXBKEPSVYÁ",31,33,"/"), ("Ift",77,80," "), ("Ift",76,79,"/"),
+            ("α",36,39," "), ("α",36,38,"/"), ("≔≢",20,23,"-"), ("jl",96,99,"-"),
+            ("jl",96,98,"/"), ("BKEPSVYÁ",31,33,"-"), ("BKEPSVYÁ",31,34," "), ("HNÇ",29,31,"-")]
+    assert sum(len(chars) for chars, *_ in unequal) == (57 if bold else 49)
+    for chars, n, m, sep in unequal:
+        for g in chars:
+            label = (g*n+sep+g*m+sep)*11+g*n+sep+"N"+g*(m-5)+"-END"
+            labels.append((label, 232, 1))
+            panel_cases += 1
     # All twenty circled numbers, including the font change after ⑩.
     length = 25 if bold else 24
     for code in range(0x2460, 0x2474):
@@ -546,8 +584,8 @@ for bold in (False, True):
             word_pairs.append(len(labels)+1)
             labels.extend(((g*n+sep)*(runs-1)+letter+last+"-END",h,down) for letter in "NH")
 assert len(word_pairs)-previous_pairs == (39+42-6) + 40 + 9*9
-assert panel_cases == 13+44+100
-assert len(labels)-fallback_start == 2*(30+39+42-6+40+9*9)+panel_cases
+assert panel_cases == 13+44+100+106
+assert len(labels)-fallback_start == 2*(30+5+39+42-6+40+9*9)+panel_cases
 
 # Bold last-word changes must be visible on plain, illustrated and merged rows.
 for g,n,sep in [("r",58," "), ("i",87,"-"), ("f",69,"/"), ("l",87," "), ("fill",19," ")]:
@@ -565,6 +603,7 @@ payload = check_biff(mixed, len(labels), npics, 2)
 assert all(payload.count(panel) == 1 for panel in panels.values())
 # Check ClientAnchor independently of Calc's rounded drawing extents.
 sheet_no = -1
+scaled_sizes = {}
 for t, val in records(mixed):
     if t == 0x809 and val[2] == 16:
         sheet_no += 1
@@ -577,16 +616,23 @@ for t, val in records(mixed):
         c1,dx1,r1,dy1,c2,dx2,r2,dy2 = struct.unpack_from("<8H", val, offset)
         assert c1 == r1 == c2 == r2 == 0
         w, h = (dx2-dx1)*col/1024, (dy2-dy1)*row/256
-        assert max(abs(w-96),abs(h-232)) <= 1, (sheet_no+1,w,h)
-calc([mixed], "xlsx", timeout=large_timeout)
-calc([mixed], "pdf", timeout=large_timeout)
+        if sheet_no+1 in scaled_pages:
+            assert 0 < h < 231 and abs(w-h*96/232) <= 1, (sheet_no+1,w,h)
+            scaled_sizes[sheet_no+1] = (w,h)
+        else:
+            assert max(abs(w-96),abs(h-232)) <= 1, (sheet_no+1,w,h)
+assert scaled_sizes.keys() == scaled_pages
+calc([mixed], "xlsx", timeout=2*large_timeout)
+calc([mixed], "pdf", timeout=2*large_timeout)
 pdf = READ / "panels.pdf"
 pages = pdf_pages(pdf)
 assert len(pages) == len(labels)
 with ZipFile(READ / "panels.xlsx") as z:
+    # All sheets reference the same large string table. Parse it once.
+    strings = shared_strings(z)
     picture_index = 0
     for i,((label,target,down),page) in enumerate(zip(labels,pages),1):
-        sheet, values = grid(z,i)
+        sheet, values = grid(z,i,strings)
         assert {k:v for k,v in values.items() if v} == {"A1":label, "B1":"NEXT"}
         if down > 1:
             assert sheet.find(".//{*}mergeCell").get("ref") == f"A1:A{down}"
@@ -595,11 +641,15 @@ with ZipFile(READ / "panels.xlsx") as z:
             continue
         picture_index += 1
         (_, img, w, h, x, y), = drawings(z,picture_index)
-        assert img.size == (96,target) and max(abs(w-96),abs(h-target)) <= 1, (i,w,h)
+        expected_w, expected_h = scaled_sizes.get(i, (96,target))
+        assert img.size == (96,target) and max(abs(w-expected_w),abs(h-expected_h)) <= 1, (i,w,h)
         bottom = max(float(t.get("yMax")) for t in page.findall(".//{*}word") if t.text!="NEXT") * 96/72
         red, _, blue = render(pdf,i,96).split()
         mask = ImageChops.subtract(red,blue).point(lambda v: 255 if v>40 else 0)
         x1,y1,x2,y2 = mask.getbbox()
+        if i in scaled_pages:
+            assert y1 > bottom and max(abs(x2-x1-w), abs(y2-y1-h)) <= 2, (i,bottom,mask.getbbox())
+            continue
         if target == 232 and i > head_start:
             # Fit-to-width scales the whole page for the wider bold NEXT.
             # Measure it from the solid header and its one-pixel grid line,
@@ -625,7 +675,7 @@ for i in word_pairs:
     assert delta.getbbox() and delta.getbbox()[3]-delta.getbbox()[1] >= 12, (i,delta.getbbox())
     if i > fallback_start:
         assert sum(delta.convert("L").histogram()[1:]) >= 65, (i,delta.getbbox())
-print(f"Calc mixed: {npics} full 96x96 and 96x232 panels below text, {len(word_pairs)} visible N/H pairs including merged cells")
+print(f"Calc mixed: {npics-len(scaled_pages)} full panels (106 restored), {len(scaled_pages)} scaled below text, {len(word_pairs)} visible N/H pairs including merged cells")
 
 # Mixed progressive/sequential streams with several subsampling factors,
 # component modes and quantization tables. The original JPEG bytes must survive.
